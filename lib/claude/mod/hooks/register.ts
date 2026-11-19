@@ -43,6 +43,8 @@ let closing = false
 /** Bumped on every session start (/resume starts one too): an older poll loop stops. */
 let generation = 0
 let runningTurn: string | undefined
+/** What the StopFailure hook said about the API error ending the running turn. */
+let apiFailure: string | undefined
 let promptChain: Promise<unknown> = Promise.resolve()
 let idCounter = 0
 let lastReason: string | undefined
@@ -360,6 +362,7 @@ export const register: Register = (on) => {
   on('turn.start', async ($, e, next) => {
     if (e.agentId !== undefined) return next(e)
     runningTurn = e.turnId
+    apiFailure = undefined
     void call($, '/turn-start')
     return next(e)
   })
@@ -368,8 +371,18 @@ export const register: Register = (on) => {
     const result = await next(e)
     if (e.agentId !== undefined) return result
     if (runningTurn === e.turnId) runningTurn = undefined
-    await call($, '/turn-complete', { answer: e.answer, isAborted: e.isAborted })
+    // A turn an API error ended has no answer: Telegram gets what the terminal shows.
+    const failure = e.reason === 'error' ? `⚠️ ${apiFailure ?? '本回合因 API 错误中断，详情见终端。'}` : undefined
+    apiFailure = undefined
+    await call($, '/turn-complete', { answer: [e.answer.trim(), failure].filter(Boolean).join('\n\n'), isAborted: e.isAborted })
     return result
+  })
+
+  // Comes just before turn.complete when an API error ends the turn; its last
+  // assistant message is the terminal's "API Error: …" line.
+  on('classic.StopFailure', async ($, e, next) => {
+    apiFailure = [e.last_assistant_message?.trim(), e.error_details?.trim()].filter(Boolean).join('\n') || `API 错误（${e.error}）`
+    return next(e)
   })
 
   // Permission dialog: the terminal dialog stays up while Telegram is asked too.

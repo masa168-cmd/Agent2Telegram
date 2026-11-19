@@ -536,6 +536,76 @@ describe("BotGateway answers", () => {
     await t.gateway.handleUpdate(topicMessage("again", 78));
     expect(await events(t.gateway, "a")).toEqual([{ type: "prompt", text: "again" }]);
   });
+
+  /** Telegram unreachable until `online()` is called. */
+  function offline(t: ReturnType<typeof setup>) {
+    const send = t.sendText.getMockImplementation()!;
+    let up = false;
+    let refuseNext: string | undefined;
+    t.sendText.mockImplementation(async (...args: Parameters<typeof send>) => {
+      if (!up) throw new Error("Telegram API request failed: fetch failed");
+      if (refuseNext) { const text = refuseNext; refuseNext = undefined; throw new Error(text); }
+      return send(...args);
+    });
+    return { online: () => { up = true; }, refuseNext: (text: string) => { refuseNext = text; } };
+  }
+
+  it("holds answers the network lost and resends them in order, with a note, once Telegram is reachable", async () => {
+    vi.useFakeTimers();
+    const t = setup();
+    await t.gateway.open({ connId: "a", cwd: "/work/alpha" });
+    const net = offline(t);
+    await t.gateway.turnCompleted("a", "first", false);
+    await vi.advanceTimersByTimeAsync(90_000);
+    expect(t.sent).toEqual([]);
+    await t.gateway.turnCompleted("a", "second", false);
+    expect(t.gateway.heldAnswers).toBe(2);
+    net.online();
+    await vi.advanceTimersByTimeAsync(5_000);
+    expect(t.sent).toEqual([
+      { chatId: CHAT, text: "（网络中断，补发 1 分钟前的回复）\nfirst", threadId: 77 },
+      { chatId: CHAT, text: "（网络中断，补发不到 1 分钟前的回复）\nsecond", threadId: 77 },
+    ]);
+    expect(t.gateway.heldAnswers).toBe(0);
+    await t.gateway.turnCompleted("a", "third", false);
+    expect(t.sent[2]).toEqual({ chatId: CHAT, text: "third", threadId: 77 });
+  });
+
+  it("still fails an answer Telegram refuses, without holding it", async () => {
+    const t = setup();
+    await t.gateway.open({ connId: "a", cwd: "/work/alpha" });
+    t.sendText.mockRejectedValueOnce(new Error("Bad Request: can't parse entities"));
+    await expect(t.gateway.turnCompleted("a", "hello", false)).rejects.toThrow(/parse entities/);
+    expect(t.gateway.heldAnswers).toBe(0);
+  });
+
+  it("drops a held answer Telegram then refuses and sends the rest", async () => {
+    vi.useFakeTimers();
+    const t = setup();
+    await t.gateway.open({ connId: "a", cwd: "/work/alpha" });
+    const net = offline(t);
+    await t.gateway.turnCompleted("a", "lost", false);
+    await t.gateway.turnCompleted("a", "kept", false);
+    net.online();
+    net.refuseNext("Bad Request: message thread not found");
+    await vi.advanceTimersByTimeAsync(5_000);
+    expect(t.sent.map(m => m.text)).toEqual(["（网络中断，补发不到 1 分钟前的回复）\nkept"]);
+    expect(t.gateway.heldAnswers).toBe(0);
+  });
+
+  it("holds at most 50 answers, dropping the oldest", async () => {
+    vi.useFakeTimers();
+    const t = setup();
+    await t.gateway.open({ connId: "a", cwd: "/work/alpha" });
+    const net = offline(t);
+    for (let i = 0; i < 52; i++) await t.gateway.turnCompleted("a", `n${i}`, false);
+    expect(t.gateway.heldAnswers).toBe(50);
+    net.online();
+    await vi.advanceTimersByTimeAsync(5_000);
+    expect(t.sent).toHaveLength(50);
+    expect(t.sent[0]?.text.endsWith("\nn2")).toBe(true);
+    expect(t.sent[49]?.text.endsWith("\nn51")).toBe(true);
+  });
 });
 
 describe("BotGateway buttons", () => {

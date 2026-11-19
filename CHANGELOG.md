@@ -2,6 +2,8 @@
 
 ## [Unreleased]
 
+- Gateway: a final answer (Claude Code, Codex) that cannot reach Telegram because the network is down is no longer lost. It is held in memory (at most 50, oldest dropped; a gateway restart drops them) and tried again every 5 s; once Telegram is reachable the held answers go out in order, each starting with "（网络中断，补发 N 分钟前的回复）". While answers are held, new ones queue behind them. Answers Telegram refuses still fail as before. Pi is unchanged.
+
 - Claude Code sessions now announce themselves in their topic when they connect, as Codex does: "Claude Code 会话已接入。本话题对应目录 ~/…". The gateway remembers the last announced session per directory, so reconnects of the same session stay quiet; a new session, or the first connect after a gateway restart, is announced; a `/restart` keeps its own "已重启" notice. Pi and Codex are unchanged.
 
 - Claude Code permission cards in Telegram are shorter: the title carries the call's own description when the tool gives one (Bash, Agent), and the body shows at most 8 lines / 400 characters of the input, ending with "…（共 N 行，完整内容见终端）" when cut (it used to show up to 1500 characters of a command, or 800 of other input).

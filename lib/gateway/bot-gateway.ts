@@ -91,6 +91,9 @@ export type GatewayDeps = {
   albumWaitMs?: number;
   now?: () => number;
   typingIntervalMs?: number;
+  /** How often answers held back by a network failure are tried again (default OUTBOX_RETRY_MS). */
+  outboxRetryMs?: number;
+  log?: (text: string) => void;
 };
 
 /** Media a thin client cannot take yet, by the field Telegram sets. */
@@ -156,6 +159,27 @@ const NO_USER_TEXT = "还没有设置你的 Telegram 用户 ID：在终端运行
 /** Same key as the Pi adapter: `telegram:<bot id>`, else a token hash. */
 export const botKey = forumBotId;
 
+/**
+ * Final answers that could not reach Telegram because the network was down:
+ * kept in memory (a gateway restart drops them), at most this many, oldest
+ * dropped first, and tried again every OUTBOX_RETRY_MS until they go through.
+ */
+const OUTBOX_LIMIT = 50;
+const OUTBOX_RETRY_MS = 5_000;
+type HeldAnswer = { chatId: number; threadId: number; html: string; at: number };
+
+/** The request never reached Telegram (no answer at all), as opposed to Telegram refusing it. */
+export function isNetworkFailure(error: unknown): boolean {
+  const text = error instanceof Error ? error.message : String(error);
+  return text.startsWith("Telegram API request failed")
+    || /\bfetch failed\b|ECONNRESET|ECONNREFUSED|ETIMEDOUT|ENOTFOUND|EAI_AGAIN|UND_ERR|socket hang up|network(?:\s|_)?error/i.test(text);
+}
+
+function heldNote(ageMs: number): string {
+  const minutes = Math.floor(ageMs / 60_000);
+  return `（网络中断，补发${minutes < 1 ? "不到 1 分钟" : ` ${minutes} 分钟`}前的回复）`;
+}
+
 function isThreadGone(error: unknown): boolean {
   return /thread not found|TOPIC_DELETED|TOPIC_CLOSED/i.test(error instanceof Error ? error.message : String(error));
 }
@@ -183,6 +207,10 @@ export class BotGateway {
   private readonly restarting = new Set<string>();
   /** The Claude session last announced in each directory's topic: its reconnects stay quiet. */
   private readonly announced = new Map<string, string>();
+  /** Answers held back by a network failure, oldest first. */
+  private readonly outbox: HeldAnswer[] = [];
+  private outboxTimer?: ReturnType<typeof setTimeout>;
+  private flushing?: Promise<void>;
 
   constructor(private readonly deps: GatewayDeps) {}
 
@@ -577,15 +605,68 @@ export class BotGateway {
     if (session.threadId === undefined || config.forumChatId === undefined) return;
     const text = answer.trim() || (isAborted ? "（已中断）" : "（本回合没有文字回复）");
     const html = markdownToTelegramHtml(text);
+    const held: HeldAnswer = { chatId: config.forumChatId, threadId: session.threadId, html, at: this.now() };
+    // Answers still waiting go first, so the topic keeps their order.
+    if (this.outbox.length > 0) {
+      this.hold(held);
+      await this.flushOutbox();
+      return;
+    }
     try {
       await this.deps.transport.sendText(config.forumChatId, html, session.threadId);
     } catch (error) {
+      if (isNetworkFailure(error)) { this.hold(held); return; }
       if (!isThreadGone(error)) throw error;
       // The topic was deleted in Telegram: make a new one and send there once.
       await this.forgetTopic(session);
       const threadId = await this.ensureTopic(session);
       if (threadId !== undefined) await this.deps.transport.sendText(config.forumChatId, html, threadId);
     }
+  }
+
+  private hold(answer: HeldAnswer): void {
+    this.outbox.push(answer);
+    if (this.outbox.length > OUTBOX_LIMIT) {
+      this.outbox.splice(0, this.outbox.length - OUTBOX_LIMIT);
+      this.deps.log?.(`outbox full: dropped the oldest held answer`);
+    }
+    this.scheduleFlush();
+  }
+
+  private scheduleFlush(): void {
+    if (this.outboxTimer || this.outbox.length === 0) return;
+    this.outboxTimer = setTimeout(() => {
+      this.outboxTimer = undefined;
+      void this.flushOutbox();
+    }, this.deps.outboxRetryMs ?? OUTBOX_RETRY_MS);
+    this.outboxTimer.unref?.();
+  }
+
+  /** Answers held back by a network failure (count). */
+  get heldAnswers(): number { return this.outbox.length; }
+
+  /** Send the held answers in order; stops at the next network failure and tries again later. */
+  flushOutbox(): Promise<void> {
+    this.flushing ??= this.sendHeld().finally(() => { this.flushing = undefined; this.scheduleFlush(); });
+    return this.flushing;
+  }
+
+  private async sendHeld(): Promise<void> {
+    let sent = 0;
+    while (this.outbox.length > 0) {
+      const answer = this.outbox[0]!;
+      try {
+        await this.deps.transport.sendText(answer.chatId, `${escapeHtml(heldNote(this.now() - answer.at))}\n${answer.html}`,
+          answer.threadId);
+        sent += 1;
+      } catch (error) {
+        if (isNetworkFailure(error)) break;
+        // Telegram refused it (topic deleted, …): it will not go through later either.
+        this.deps.log?.(`held answer dropped: ${String(error)}`);
+      }
+      this.outbox.shift();
+    }
+    if (sent > 0) this.deps.log?.(`resent ${sent} held answer(s)${this.outbox.length ? `, ${this.outbox.length} still held` : ""}`);
   }
 
   /**

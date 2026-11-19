@@ -167,6 +167,7 @@ async function serveAgent(spec: AgentSpec, stopping: () => boolean, onStop: Arra
     ...(spec.isEnabled ? { isEnabled: spec.isEnabled } : {}),
     ...(spec.commands ? { commands: spec.commands } : {}),
     getConfig: () => config,
+    log: (text: string) => log(`${tag} ${text}`),
     api: (method, body) => telegramApi(config.botToken!, method, body, abort.signal, config.apiBase),
     transport: createTelegramTransport(() => config, { getAbortSignal: () => abort.signal }),
     // The gateway is not in the agent's process tree, so the helper outlives it.

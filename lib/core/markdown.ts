@@ -90,8 +90,9 @@ function wrapBold(html: string): string {
 }
 
 // ── Table strategies (mobile-first) ─────────────────────────────────────────
-// Telegram has no <table>; these three layouts trade off density vs. mobile
-// readability. See PR-1c plan: card (default) / box (narrow ASCII) / transpose (wide).
+// The HTML parse mode has no <table>, so this is what a table looks like when it
+// cannot go out as a Rich Message: transpose (default) / box (narrow ASCII) / card
+// (single column).
 
 /** Box-drawing grid in <pre> — plain text only (no inline tags inside <pre>). */
 function renderBoxTable(headerText: string[], rowsText: string[][], colWidths: number[]): string {
@@ -107,17 +108,9 @@ function renderBoxTable(headerText: string[], rowsText: string[][], colWidths: n
   return `<pre>${lines.join("\n")}</pre>\n`;
 }
 
-/** Card-style: bold header row, bold first column (primary key), 2-space sep. */
+/** Card-style, for a single column: bold header, a rule, one row per line. */
 function renderCardTable(headerHtml: string[], rowsHtml: string[][]): string {
-  const lines: string[] = [];
-  lines.push(headerHtml.map((h) => wrapBold(h)).join("  "));
-  lines.push("──");
-  for (const row of rowsHtml) {
-    const cells = headerHtml.map((_, i) => (i < row.length ? row[i] : ""));
-    const first = cells[0] ? wrapBold(cells[0]) : "";
-    const rest = cells.slice(1).filter((c) => c.length > 0).join("  ");
-    lines.push([first, rest].filter(Boolean).join("  "));
-  }
+  const lines = [wrapBold(headerHtml[0]), "──", ...rowsHtml.map((row) => wrapBold(row[0] ?? ""))];
   return lines.join("\n") + "\n\n";
 }
 
@@ -125,8 +118,7 @@ function renderCardTable(headerHtml: string[], rowsHtml: string[][]): string {
 function renderTransposedTable(headerHtml: string[], rowsHtml: string[][]): string {
   // Each data row becomes a block of `label: value` lines (all columns
   // included, labels bolded), blocks separated by a blank line. No orphaned
-  // title / no indent / no heavy separator — the most mobile-readable layout
-  // for wide tables (many columns, few rows).
+  // title / no indent / no heavy separator: every value says which column it is in.
   const blocks: string[] = [];
   for (const row of rowsHtml) {
     const cells = headerHtml.map((_, i) => (i < row.length ? row[i] : ""));
@@ -387,18 +379,13 @@ const renderer = {
     // ASCII width is unambiguous (1 char = 1 cell) in Telegram's monospace font,
     // so the <pre> grid aligns reliably. Bound by total natural width (~40
     // chars fits an iPhone portrait <pre>) so normal command/desc tables qualify;
-    // longer cells fall through to card which wraps naturally.
+    // longer cells fall through to the blocks below, which wrap naturally.
     if (numCols === 2 && allAscii && naturalWidth <= 40) {
       return renderBoxTable(headerText, rowsText, colWidths);
     }
-    // T5: wide table -> transpose to vertical cards (one block per row), so a
-    //    many-column table never forces horizontal scroll on mobile.
-    if (numCols > 4 || naturalWidth > 60) {
-      return renderTransposedTable(headerHtml, rowsHtml);
-    }
-    // T1 default: card-style - bold header + bold first column (primary key),
-    // 2-space column separator, wraps naturally, never overflows.
-    return renderCardTable(headerHtml, rowsHtml);
+    // Columns set apart by spaces alone cannot be told apart once a row wraps
+    // (CJK text above all), so every other table becomes one block per row.
+    return numCols === 1 ? renderCardTable(headerHtml, rowsHtml) : renderTransposedTable(headerHtml, rowsHtml);
   },
 
   list(this: TelegramRendererContext, token: Tokens.List): string {

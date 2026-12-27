@@ -189,20 +189,19 @@ describe("splitTelegramHtml — table consistency", () => {
     }
   });
 
-  it("card table: every split chunk repeats the header row", () => {
-    // 3-col table (not 2, so not box) with naturalWidth <= 60 (so not transpose)
-    // but enough rows to exceed MAX and force a card split.
+  it("labelled-row table: every split chunk holds whole rows, none lost", () => {
+    // 3-col table (so not box) with enough rows to exceed MAX and force a split.
     const rows = Array.from({ length: 150 }, (_, i) => `| r${i} | ${"v".repeat(15)}${i} | ${"x".repeat(15)}${i} |`).join("\n");
     const md = `| A | B | C |\n| --- | --- | --- |\n${rows}`;
     const html = markdownToTelegramHtml(md);
-    expect(html).not.toContain("<pre>"); // card, not box
+    expect(html).not.toContain("<pre>"); // blocks, not box
     const chunks = splitTelegramHtml(html, MAX);
     expect(chunks.length).toBeGreaterThan(1);
     for (const chunk of chunks) {
-      expect(chunk).toContain("<b>A</b>");
-      expect(chunk).toContain("──");
+      for (const row of chunk.split("\n\n")) expect(row).toMatch(/^<b>A<\/b>: r\d+\n<b>B<\/b>: v+\d+\n<b>C<\/b>: x+\d+$/);
       expect(Buffer.byteLength(chunk, "utf8")).toBeLessThanOrEqual(MAX);
     }
+    expect(chunks.join("\n\n").split("\n\n")).toHaveLength(150);
   });
 
   it("never produces a chunk over the hard 4096 limit (no fallback trigger)", () => {

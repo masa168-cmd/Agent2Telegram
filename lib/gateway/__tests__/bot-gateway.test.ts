@@ -537,6 +537,28 @@ describe("BotGateway answers", () => {
     expect(await events(t.gateway, "a")).toEqual([{ type: "prompt", text: "again" }]);
   });
 
+  it("sends an answer with a table as a Rich Message too, also when it was held back; others as HTML only", async () => {
+    vi.useFakeTimers();
+    const t = setup();
+    await t.gateway.open({ connId: "a", cwd: "/work/alpha" });
+    const table = "说明\n\n| 甲 | 乙 |\n| --- | --- |\n| 1 | 2 |";
+    const rich = () => (t.sendText.mock.calls.at(-1) as unknown[])[4];
+    await t.gateway.turnCompleted("a", "no table", false);
+    expect(rich()).toBeUndefined();
+    await t.gateway.turnCompleted("a", table, false);
+    expect(rich()).toBe(table);
+    expect(t.sent.at(-1)).toMatchObject({ threadId: 77, text: expect.stringContaining("<b>甲</b>: 1") });
+    t.sendText.mockRejectedValueOnce(new Error("Bad Request: message thread not found"));
+    await t.gateway.turnCompleted("a", table, false);
+    expect(t.sent.at(-1)?.threadId).toBe(78);
+    expect(rich()).toBe(table);
+    const net = offline(t);
+    await t.gateway.turnCompleted("a", table, false);
+    net.online();
+    await vi.advanceTimersByTimeAsync(5_000);
+    expect(rich()).toBe(`（网络中断，补发不到 1 分钟前的回复）\n\n${table}`);
+  });
+
   /** Telegram unreachable until `online()` is called. */
   function offline(t: ReturnType<typeof setup>) {
     const send = t.sendText.getMockImplementation()!;

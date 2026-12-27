@@ -137,7 +137,7 @@ describe("markdownToTelegramHtml", () => {
     expect(result).not.toContain("```");
   });
 
-  // ── Tables (PR-1c: three mobile-first strategies) ──
+  // ── Tables (HTML fallback layouts) ──
 
   it("box-drawing for narrow 2-col all-ASCII short table", () => {
     const result = markdownToTelegramHtml(
@@ -158,27 +158,17 @@ describe("markdownToTelegramHtml", () => {
     expect(result).not.toContain("<b>");
   });
 
-  it("card-style for 3-column table (default strategy)", () => {
+  it("one labelled block per row for a 3-column table (default strategy)", () => {
     const result = markdownToTelegramHtml(
       "| Command | Description | Notes |\n| --- | --- | --- |\n| ls | List files | Common |\n| ps | Processes | Debug |",
     );
-    // No <pre> (card wraps naturally); header bold, first column bold
-    expect(result).not.toContain("<pre>");
-    expect(result).toContain("<b>Command</b>");
-    expect(result).toContain("<b>ls</b>");
-    expect(result).toContain("<b>ps</b>");
-    // Header / row separator
-    expect(result).toContain("──");
-    expect(result).toContain("List files");
-    expect(result).toContain("Processes");
+    expect(result.trim()).toBe("<b>Command</b>: ls\n<b>Description</b>: List files\n<b>Notes</b>: Common\n\n"
+      + "<b>Command</b>: ps\n<b>Description</b>: Processes\n<b>Notes</b>: Debug");
   });
 
-  it("card-style bolds header even for plain ASCII 3-col table", () => {
-    const result = markdownToTelegramHtml("| A | B | C |\n| --- | --- | --- |\n| 1 | 2 | 3 |");
-    expect(result).toContain("<b>A</b>");
-    expect(result).toContain("<b>B</b>");
-    expect(result).toContain("<b>C</b>");
-    expect(result).toContain("<b>1</b>");
+  it("labels every value of a short 2-column Chinese table", () => {
+    const result = markdownToTelegramHtml("| 甲方管 | 乙方管 |\n| --- | --- |\n| 地址、密钥 | 模型列表 |");
+    expect(result.trim()).toBe("<b>甲方管</b>: 地址、密钥\n<b>乙方管</b>: 模型列表");
   });
 
   it("transpose for wide table (>4 columns)", () => {

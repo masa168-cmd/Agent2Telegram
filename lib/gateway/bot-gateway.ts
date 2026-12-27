@@ -4,6 +4,7 @@ import { join, resolve } from "node:path";
 import { forumBotId, forumTopicKey, forumTopicName } from "../core/forum-binding.ts";
 import { escapeHtml } from "../core/html.ts";
 import { markdownToTelegramHtml } from "../core/markdown.ts";
+import { richMarkdownForTables } from "../core/rich-message.ts";
 import type { TelegramConfig, TelegramMessage, TelegramTransport, TelegramUpdate } from "../core/types.ts";
 import { runtimeDir } from "./paths.ts";
 import type { RestartJob } from "./restart-helper.ts";
@@ -166,7 +167,8 @@ export const botKey = forumBotId;
  */
 const OUTBOX_LIMIT = 50;
 const OUTBOX_RETRY_MS = 5_000;
-type HeldAnswer = { chatId: number; threadId: number; html: string; at: number };
+/** `rich`: the same answer as a Rich Message, when it has a table (the transport falls back to `html`). */
+type HeldAnswer = { chatId: number; threadId: number; html: string; rich?: string; at: number };
 
 /** The request never reached Telegram (no answer at all), as opposed to Telegram refusing it. */
 export function isNetworkFailure(error: unknown): boolean {
@@ -605,7 +607,8 @@ export class BotGateway {
     if (session.threadId === undefined || config.forumChatId === undefined) return;
     const text = answer.trim() || (isAborted ? "（已中断）" : "（本回合没有文字回复）");
     const html = markdownToTelegramHtml(text);
-    const held: HeldAnswer = { chatId: config.forumChatId, threadId: session.threadId, html, at: this.now() };
+    const rich = richMarkdownForTables(text);
+    const held: HeldAnswer = { chatId: config.forumChatId, threadId: session.threadId, html, rich, at: this.now() };
     // Answers still waiting go first, so the topic keeps their order.
     if (this.outbox.length > 0) {
       this.hold(held);
@@ -613,14 +616,14 @@ export class BotGateway {
       return;
     }
     try {
-      await this.deps.transport.sendText(config.forumChatId, html, session.threadId);
+      await this.deps.transport.sendText(config.forumChatId, html, session.threadId, undefined, rich);
     } catch (error) {
       if (isNetworkFailure(error)) { this.hold(held); return; }
       if (!isThreadGone(error)) throw error;
       // The topic was deleted in Telegram: make a new one and send there once.
       await this.forgetTopic(session);
       const threadId = await this.ensureTopic(session);
-      if (threadId !== undefined) await this.deps.transport.sendText(config.forumChatId, html, threadId);
+      if (threadId !== undefined) await this.deps.transport.sendText(config.forumChatId, html, threadId, undefined, rich);
     }
   }
 
@@ -656,8 +659,9 @@ export class BotGateway {
     while (this.outbox.length > 0) {
       const answer = this.outbox[0]!;
       try {
-        await this.deps.transport.sendText(answer.chatId, `${escapeHtml(heldNote(this.now() - answer.at))}\n${answer.html}`,
-          answer.threadId);
+        const note = heldNote(this.now() - answer.at);
+        await this.deps.transport.sendText(answer.chatId, `${escapeHtml(note)}\n${answer.html}`, answer.threadId, undefined,
+          answer.rich && `${note}\n\n${answer.rich}`);
         sent += 1;
       } catch (error) {
         if (isNetworkFailure(error)) break;

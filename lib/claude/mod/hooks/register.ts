@@ -27,6 +27,8 @@ const CHAT = '💬 先聊聊'
 const CANCEL = '✖️ 取消'
 /** A menu nobody answers goes away after this. */
 const MENU_TIMEOUT_MS = 5 * 60_000
+/** A command still running after this may be waiting on a terminal dialog. */
+const COMMAND_HINT_MS = 5_000
 const MODELS = [['Opus', 'opus'], ['Sonnet', 'sonnet'], ['Haiku', 'haiku']] as const
 const EFFORTS = ['low', 'medium', 'high', 'xhigh', 'max'] as const
 const CHAT_REASON = '用户选择先就这些问题聊一聊，暂不作答。请停下来，等待用户的下一条消息。'
@@ -43,6 +45,8 @@ let closing = false
 /** Bumped on every session start (/resume starts one too): an older poll loop stops. */
 let generation = 0
 let runningTurn: string | undefined
+/** Set while a /model tapped in Telegram runs, until its PreModelSwitch hook takes it. */
+let modelTapped = false
 /** What the StopFailure hook said about the API error ending the running turn. */
 let apiFailure: string | undefined
 let promptChain: Promise<unknown> = Promise.resolve()
@@ -189,6 +193,15 @@ async function menu($: EngineInterface, title: string, body: string, labels: str
   return index >= 0 ? index : undefined
 }
 
+/** Run a command; when it takes long, say in the topic that the terminal may be asking something. */
+async function runCommand($: EngineInterface, command: string, args: string): Promise<{ text?: string }> {
+  let done = false
+  $.clock.after(COMMAND_HINT_MS, () => {
+    if (!done) void notice($, `/${command} 还没完成，终端可能在等待确认，请到终端处理。`)
+  })
+  try { return await $.command.run({ command, args }) } finally { done = true }
+}
+
 /** The effort Claude Code will use for `model`: its own setting, else the global one. */
 async function currentEffort($: EngineInterface, model: string): Promise<string | undefined> {
   const perModel = await $.settings.read({ key: 'modelSettings' }).catch(() => undefined) as
@@ -215,13 +228,46 @@ async function statusText($: EngineInterface): Promise<string> {
   ].join('\n')
 }
 
+/**
+ * The models Claude Code discovered from the API gateway (its own cache file,
+ * undocumented; there is no engine call for it). Undefined when there is none.
+ */
+async function gatewayModels($: EngineInterface): Promise<{ id: string; name: string }[] | undefined> {
+  try {
+    const configDir = (await $.env.get('CLAUDE_CONFIG_DIR')) ?? `${await $.env.get('HOME')}/.claude`
+    const cache = JSON.parse(await $.fs.read(`${configDir}/cache/gateway-models.json`)) as
+      { models?: { id?: unknown; display_name?: unknown }[] }
+    const models = (cache.models ?? []).flatMap(m => (typeof m.id === 'string' && m.id
+      ? [{ id: m.id, name: typeof m.display_name === 'string' && m.display_name ? m.display_name : m.id }] : []))
+    return models.length > 0 ? models : undefined
+  } catch (error) {
+    $.ui.log(`agent2telegram: gateway models: ${String(error)}`, { to: 'debug' })
+    return undefined
+  }
+}
+
 async function pickModel($: EngineInterface): Promise<void> {
-  const model = await $.session.model()
-  const labels = MODELS.map(([label, alias]) => (model.includes(alias) ? `✔ ${label}` : label))
-  const index = await menu($, '切换模型', `当前：${model}\n切换后同时设为新会话的默认模型。`, labels)
+  const [model, found] = await Promise.all([$.session.model(), gatewayModels($)])
+  // The session's model can carry a context suffix: `claude-opus-5-5[1m]`.
+  const isId = (current: string, id: string) => current.replace(/\[[^\]]*\]$/, '') === id
+  const versions = found ?? []
+  const listed = versions.some(v => isId(model, v.id))
+  const choices = [
+    ...MODELS.map(([label, alias]) => ({ label, arg: alias as string,
+      current: !listed && model.includes(alias), matches: (now: string) => now.includes(alias) })),
+    // Two ids can share a display name; the tapped label must tell them apart.
+    ...versions.map(v => ({ label: versions.filter(o => o.name === v.name).length > 1 ? `${v.name}（${v.id}）` : v.name,
+      arg: v.id, current: isId(model, v.id), matches: (now: string) => isId(now, v.id) })),
+  ]
+  const body = `当前：${model}\n切换后同时设为新会话的默认模型，并会重读全部历史，下一次回复更慢、更费 token。${found ? '' : '\n没有读到具体版本列表，只列出常用三项。'}`
+  const index = await menu($, '切换模型', body, choices.map(c => (c.current ? `✔ ${c.label}` : c.label)))
   if (index === undefined) return
-  await $.command.run({ command: 'model', args: MODELS[index]![1] })
-  await notice($, `已切换到 ${await $.session.model()}（同时设为新会话默认）。`)
+  const choice = choices[index]!
+  modelTapped = true
+  const out = await runCommand($, 'model', choice.arg).finally(() => { modelTapped = false })
+  const now = await $.session.model()
+  await notice($, choice.matches(now) ? `已切换到 ${now}（同时设为新会话默认）。`
+    : [`⚠️ 没有切换到 ${choice.label}，当前模型是 ${now}。`, out.text?.trim()].filter(Boolean).join('\n'))
 }
 
 async function pickEffort($: EngineInterface): Promise<void> {
@@ -230,7 +276,7 @@ async function pickEffort($: EngineInterface): Promise<void> {
   const labels = EFFORTS.map(level => (level === effort ? `✔ ${level}` : level))
   const index = await menu($, '思考强度', `模型：${model}，当前：${effort ?? '未知'}\n切换后同时设为该模型新会话的默认强度；模型不支持的档位会自动降级。`, labels)
   if (index === undefined) return
-  const out = await $.command.run({ command: 'effort', args: EFFORTS[index]! })
+  const out = await runCommand($, 'effort', EFFORTS[index]!)
   await notice($, out.text?.trim() || `强度已设为 ${EFFORTS[index]}。`)
 }
 
@@ -384,6 +430,16 @@ export const register: Register = (on) => {
     apiFailure = [e.last_assistant_message?.trim(), e.error_details?.trim()].filter(Boolean).join('\n') || `API 错误（${e.error}）`
     return next(e)
   })
+
+  // The terminal's "Switch model?" (warm prompt cache) cannot be seen in Telegram;
+  // the menu there says what a switch costs, so the tap is the confirmation.
+  // Terminal switches, and another hook's own decision, are left alone.
+  on('classic.PreModelSwitch', async ($, e, next) => {
+    const tapped = modelTapped && e.source === 'command'
+    if (tapped) modelTapped = false
+    const result = await next(e)
+    return tapped && !result.block && !result.permissionDecision ? { ...result, permissionDecision: 'allow' } : result
+  }).catch(($, e, next) => next(e)) // on failure, the terminal asks as usual
 
   // Permission dialog: the terminal dialog stays up while Telegram is asked too.
   // A Telegram tap answers it (the dialog closes); a terminal answer aborts this

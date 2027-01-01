@@ -72,7 +72,7 @@ a2t enable codex    # 该目录在终端里运行的 Codex 会话约 5 秒内自
 | --- | --- |
 | `/stop` | 中断当前回合 |
 | `/status` | 一条消息看全：模型与强度、目录、会话 ID、对话轮数、上下文占用、用量、本会话花费 |
-| `/model` | 按钮切换 Opus / Sonnet / Haiku；**同时设为新会话的默认模型**（和终端里 `/model 名称` 一样） |
+| `/model` | 按钮切换 Opus / Sonnet / Haiku，以及 Claude Code 从 API 网关查到的各具体版本（没有这份列表时只有前三项）；**同时设为新会话的默认模型**（和终端里 `/model 名称` 一样） |
 | `/effort` | 按钮切换思考强度 low / medium / high / xhigh / max；同时设为该模型的默认强度，模型不支持的档位自动降级 |
 | `/commands` | 按钮列出你的技能和插件命令，点了就执行 |
 | `/compact` | 压缩上下文 |

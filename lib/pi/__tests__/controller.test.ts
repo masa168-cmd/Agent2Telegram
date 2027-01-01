@@ -129,7 +129,7 @@ describe("createTelegramController media message behavior", () => {
       },
     });
 
-    expect(prompts).toHaveLength(1);
+    await vi.waitFor(() => expect(prompts).toHaveLength(1));
     expect(prompts[0]).toContain("[telegram attachment]");
     expect(prompts[0]).toContain("document: photo.png");
   });
@@ -190,7 +190,7 @@ describe("createTelegramController media message behavior", () => {
       ],
     });
 
-    expect(prompts).toHaveLength(1);
+    await vi.waitFor(() => expect(prompts).toHaveLength(1));
     expect(prompts[0]).toContain("Analyze this image");
     expect(prompts[0]).toContain("- photo");
     expect(prompts[0]).not.toContain("photo frame");
@@ -518,7 +518,7 @@ describe("createTelegramController media message behavior", () => {
       ],
     });
 
-    expect(prompts).toHaveLength(1);
+    await vi.waitFor(() => expect(prompts).toHaveLength(1));
     // The model gets one line per attachment: the local path only, no frame count or file ID.
     expect(prompts[0]).toContain("[telegram attachment]\n- photo: /tmp/saved/photo-large.jpg");
     expect(prompts[0]).not.toContain("photo frame");

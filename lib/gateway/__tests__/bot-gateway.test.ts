@@ -773,15 +773,16 @@ describe("BotGateway rich mode (Pi)", () => {
 });
 
 describe("BotGateway sessions without a usable pid (Pi in a container)", () => {
-  /** One Pi session connected without a pid and waiting in a poll whose connection the test can break. */
-  async function connected(options: Parameters<typeof setup>[1] = { rich: true }) {
+  /** One Pi session, without a pid unless the test gives one, waiting in a poll whose connection the test can break. */
+  async function connected({ pid, ...options }: Parameters<typeof setup>[1] & { pid?: number } = {}) {
     vi.useFakeTimers();
-    const t = setup(undefined, options);
+    const t = setup(undefined, { rich: true, ...options });
     const poll = (connId = "a") => {
       const connection = new AbortController();
       return { kill: () => connection.abort(), reply: t.gateway.poll(connId, 20_000, [], connection.signal) };
     };
-    const open = (connId: string, claudeSessionId: string) => t.gateway.open({ connId, cwd: "/work/alpha", claudeSessionId });
+    const open = (connId: string, claudeSessionId: string) =>
+      t.gateway.open({ connId, cwd: "/work/alpha", claudeSessionId, ...(pid === undefined ? {} : { pid }) });
     expect(await open("a", "s1")).toMatchObject({ ok: true, threadId: 77 });
     await t.gateway.poll("a", 0); // the "topic created" log
     return { ...t, open, poll };
@@ -872,13 +873,74 @@ describe("BotGateway sessions without a usable pid (Pi in a container)", () => {
     expect(t.gateway.sessionCount).toBe(0);
   });
 
-  it.each([
-    ["a Pi with a pid", { rich: true }, 100],
-    ["Claude Code, pid or not", {}, undefined],
-  ] as const)("leaves %s to the existing checks when a poll connection breaks", async (_name, options, pid) => {
+  it("says so when a frozen Pi never took the message it was handed", async () => {
+    const t = await connected({ pid: 100 });
+    const { reply } = t.poll();
+    await t.gateway.handleUpdate(topicMessage("anyone awake?"));
+    expect(await reply).toMatchObject({ events: [{}] });
+    vi.advanceTimersByTime(SESSION_STALE_MS);
+    t.gateway.reap();
+    expect(t.sent).toEqual([]);
+    vi.advanceTimersByTime(1);
+    t.gateway.reap();
+    await vi.waitFor(() => expect(t.sent.map(s => s.text)).toEqual(["Pi 会话已断开，有 1 条消息没有处理，请重新发送。"]));
+  });
+
+  it("keeps messages for a Pi with a pid as long as its process runs, and delivers them once", async () => {
+    const t = await connected({ pid: 100 });
+    t.poll().kill();
+    await t.gateway.handleUpdate(topicMessage("while it was away"));
+    vi.advanceTimersByTime(SESSION_LOST_MS);
+    t.gateway.reap();
+    expect(await t.poll().reply).toMatchObject({ events: [{ type: "update", update: { message: { text: "while it was away" } } }] });
+    const { reply } = t.poll();
+    vi.advanceTimersByTime(20_000);
+    expect(await reply).toEqual({ events: [] });
+    expect(t.sent).toEqual([]);
+  });
+
+  it("says how many messages a Pi with a pid left unhandled when it crashed", async () => {
+    let alive = true;
+    const t = await connected({ pid: 100, alive: () => alive });
+    t.poll().kill();
+    alive = false;
+    await t.gateway.handleUpdate(topicMessage("are you there?"));
+    t.gateway.reap();
+    expect(t.gateway.sessionCount).toBe(0);
+    await vi.waitFor(() => expect(t.sent).toEqual([{ chatId: CHAT, threadId: 77, text: "Pi 会话已断开，有 1 条消息没有处理，请重新发送。" }]));
+  });
+
+  it("counts a message that went out just as Pi died, but none that Pi had taken", async () => {
+    let alive = true;
+    const t = await connected({ pid: 100, alive: () => alive });
+    const first = t.poll();
+    await t.gateway.handleUpdate(topicMessage("taken"));
+    expect(await first.reply).toMatchObject({ events: [{}] });
+    const second = t.poll(); // it asks again: the first one arrived
+    await t.gateway.handleUpdate(topicMessage("into the void"));
+    expect(await second.reply).toMatchObject({ events: [{}] });
+    alive = false;
+    await t.gateway.handleUpdate(topicMessage("a moment later"));
+    t.gateway.reap();
+    await vi.waitFor(() => expect(t.sent.map(s => s.text)).toEqual(["Pi 会话已断开，有 2 条消息没有处理，请重新发送。"]));
+  });
+
+  it("reports nothing when Pi exits after it took everything", async () => {
+    const t = await connected({ pid: 100 });
+    const first = t.poll();
+    await t.gateway.handleUpdate(topicMessage("taken"));
+    expect(await first.reply).toMatchObject({ events: [{}] });
+    t.poll();
+    t.gateway.close("a");
+    expect(t.gateway.sessionCount).toBe(0);
+    await vi.advanceTimersByTimeAsync(1_000);
+    expect(t.sent).toEqual([]);
+  });
+
+  it("leaves Claude Code to the existing checks when a poll connection breaks", async () => {
     vi.useFakeTimers();
-    const t = setup(undefined, options);
-    await t.gateway.open({ connId: "a", cwd: "/work/alpha", claudeSessionId: "s1", ...(pid === undefined ? {} : { pid }) });
+    const t = setup();
+    await t.gateway.open({ connId: "a", cwd: "/work/alpha", claudeSessionId: "s1" });
     await t.gateway.poll("a", 0); // the "topic created" log
     const connection = new AbortController();
     const reply = t.gateway.poll("a", 20_000, [], connection.signal);

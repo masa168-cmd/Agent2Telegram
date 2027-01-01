@@ -1,11 +1,12 @@
 import { realpathSync } from "node:fs";
-import { chmod, mkdtemp, mkdir, readdir, readFile, rm } from "node:fs/promises";
+import { chmod, mkdtemp, mkdir, readdir, readFile, rm, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { tmpdir } from "node:os";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { SessionManager, SettingsManager } from "@earendil-works/pi-coding-agent";
 import { readBudget } from "../context-budget/config.ts";
 import { writeBotRegistry, writeProjectBinding } from "../../core/config.ts";
+import { runWithTelegramTurn } from "../../core/turn-context.ts";
 import type { GatewayClientDeps, GatewayOpen } from "../gateway-client.ts";
 import extension from "../../../index.ts";
 
@@ -59,7 +60,9 @@ async function setup(options: { unpaired?: boolean; gap?: string; readOnly?: boo
     const parsed = new URL(String(url)); expect(parsed.hostname).toBe("127.0.0.1");
     if (parsed.pathname.includes("/file/bot")) {
       fileStarted = true;
-      if (blockFile) await new Promise<void>(resolve => { releaseFile = resolve; });
+      if (blockFile) await new Promise<void>((resolve, reject) => {
+        releaseFile = resolve; init?.signal?.addEventListener("abort", () => reject(init.signal!.reason));
+      });
       return new Response("synthetic incoming contents");
     }
     const method = parsed.pathname.split("/").at(-1)!;
@@ -226,6 +229,44 @@ describe("real extension entry wired to fake Pi and Telegram (offline)", () => {
     expect(f.prompts).toEqual([]); expect((await readdir(f.cwd)).filter(name => name.endsWith(".txt"))).toEqual([]);
     expect(await readdir(f.uploads).catch(() => [])).toEqual([]);
   });
+  it("handles a text only after the file sent before it, and commands at once", async () => {
+    const f = await setup(); f.blockFile();
+    await f.dispatch(incoming(1));
+    await vi.waitFor(() => expect(f.fileStarted()).toBe(true));
+    await f.dispatch(incoming(2, "what is in it?"));
+    await f.dispatch(incoming(3, "/cwd"));
+    await vi.waitFor(() => expect(f.texts().some(text => text.includes(`cwd: ${f.cwd}`))).toBe(true));
+    expect(f.prompts).toEqual([]);
+    f.releaseFile();
+    await vi.waitFor(() => expect(f.prompts).toHaveLength(2));
+    expect(f.prompts[0]).toContain(f.uploads);
+    expect(f.prompts[1]).toBe("what is in it?");
+  });
+  it("drops a file that is still downloading at /stop, and goes on with what comes after it", async () => {
+    const f = await setup(); f.blockFile();
+    await f.dispatch(incoming(1));
+    await vi.waitFor(() => expect(f.fileStarted()).toBe(true));
+    await f.dispatch(incoming(2, "what is in it?"));
+    await f.dispatch(incoming(3, "/stop"));
+    await vi.waitFor(() => expect(f.texts().some(text => text.includes("Interrupt requested"))).toBe(true));
+    await f.dispatch(incoming(4, "something else"));
+    await vi.waitFor(() => expect(f.prompts).toEqual(["something else"])); // though the download never ends
+    expect(f.texts().some(text => text.includes("附件未保存"))).toBe(false);
+  });
+  it("gives up a file that takes too long, says so, and goes on with the text after it", async () => {
+    const limit = new AbortController(); const timeout = vi.spyOn(AbortSignal, "timeout").mockReturnValue(limit.signal);
+    const f = await setup(); f.blockFile();
+    await f.dispatch(incoming(1));
+    await vi.waitFor(() => expect(f.fileStarted()).toBe(true));
+    await f.dispatch(incoming(2, "what is in it?"));
+    expect(timeout.mock.calls).toEqual([[120_000]]);
+    expect(f.prompts).toEqual([]);
+    limit.abort(new DOMException("The operation was aborted due to timeout", "TimeoutError"));
+    await vi.waitFor(() => expect(f.prompts).toHaveLength(2));
+    expect(f.texts().some(text => /附件未保存[^]*timeout/.test(text))).toBe(true);
+    expect(f.prompts[0]).toContain("保存失败");
+    expect(f.prompts[1]).toBe("what is in it?");
+  });
   it("starts, receives and answers when nothing of its configuration can be saved", async () => {
     const f = await setup({ readOnly: true });
     await f.dispatch(incoming(1, "read-only hello"));
@@ -291,6 +332,21 @@ describe("real extension entry wired to fake Pi and Telegram (offline)", () => {
     await next.get("session_start")!({ type: "session_start", reason: "startup" }, f.ctx);
     expect(first).toMatchObject({ stopped: true, replaced: true });
     await vi.waitFor(() => expect(f.gateway()).not.toBe(first));
+    await next.get("session_shutdown")!({ type: "session_shutdown", reason: "quit" }, f.ctx);
+  });
+  it("applies the saved budget to a session that /new from Telegram started", async () => {
+    const f = await setup();
+    await mkdir(join(f.cwd, ".pi"));
+    await writeFile(join(f.cwd, ".pi", "context-budget.json"),
+      JSON.stringify({ version: 1, models: { "fake/offline": { contextWindow: 1050000, compactAtTokens: 800000 } } }));
+    const next = new Map<string, (event: any, ctx: any) => unknown>();
+    extension({ ...f.pi, on: (name: string, handler: any) => { next.set(name, handler); return () => undefined; } });
+    // Pi starts the new session from inside the command that asked for it.
+    await runWithTelegramTurn({ chatId: -100123, messageThreadId: 11, queuedAttachments: [] },
+      () => next.get("session_start")!({ type: "session_start", reason: "new" }, f.ctx));
+    expect(f.hostUi.notify.mock.calls.map(call => call[0])).toEqual([]);
+    expect(f.session.model.contextWindow).toBe(1050000);
+    expect(f.settingsManager.getCompactionSettings(f.session.model).reserveTokens).toBe(250000);
     await next.get("session_shutdown")!({ type: "session_shutdown", reason: "quit" }, f.ctx);
   });
 });

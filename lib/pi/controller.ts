@@ -696,13 +696,6 @@ function isBashRunning(session: CapturedAgentSession): boolean {
   return (session as unknown as Record<string, unknown>).isBashRunning === true;
 }
 
-/** Text that must not be swallowed by a dialog: shell input and slash commands. */
-function isDialogExemptText(text: string): boolean {
-  const trimmed = text.trim();
-  if (trimmed.startsWith("!")) return true;
-  return parseLeadingCommand(trimmed) !== undefined;
-}
-
 export function createTelegramController(deps: {
   getSession: () => CapturedAgentSession | undefined;
   transport: TelegramTransport;
@@ -716,7 +709,7 @@ export function createTelegramController(deps: {
   getActiveTurns?(): TelegramTurn[];
   beginTelegramTurn(chatId: number, replaceMessageId?: number, messageThreadId?: number, sourceMessageId?: number): TelegramTurn | undefined;
   endTelegramTurn(chatId: number, turn: TelegramTurn): void;
-  saveIncomingTelegramAttachment?: (fileId: string, fileName: string | undefined, kind: string) => Promise<string>;
+  saveIncomingTelegramAttachment?: (fileId: string, fileName: string | undefined, kind: string, interrupted: AbortSignal) => Promise<string>;
   getConfig?: () => TelegramConfig;
   tuiBridge?: TuiBridgeAdapter;
   /** Host-family probe; overridable for tests. Defaults to the live module check. */
@@ -871,15 +864,19 @@ export function createTelegramController(deps: {
 
   // Per chat/thread prompt queues: each Telegram topic chains independently.
   const promptTails = new Map<string, Promise<void>>();
-  // Increasing generation per chat/thread lets stop invalidate pending queue items.
-  const interruptGenerationByTarget = new Map<string, number>();
+  // What stop aborts per chat/thread: the pending queue items, and the downloads they wait for.
+  const interruptsByTarget = new Map<string, AbortController>();
 
   const getOrCreateTail = (key: string): Promise<void> => promptTails.get(key) ?? Promise.resolve();
   const setTail = (key: string, tail: Promise<void>) => promptTails.set(key, tail);
-  const getInterruptGeneration = (key: string): number => interruptGenerationByTarget.get(key) ?? 0;
-  const bumpInterruptGeneration = (key: string): void => {
-    const next = getInterruptGeneration(key) + 1;
-    interruptGenerationByTarget.set(key, next);
+  const getInterruptSignal = (key: string): AbortSignal => {
+    const interrupt = interruptsByTarget.get(key) ?? new AbortController();
+    interruptsByTarget.set(key, interrupt);
+    return interrupt.signal;
+  };
+  const interruptPending = (key: string): void => {
+    interruptsByTarget.get(key)?.abort();
+    interruptsByTarget.delete(key);
   };
 
   const fastInterrupt = async (chatId: number, messageThreadId?: number, sourceMessageId?: number) => {
@@ -889,7 +886,7 @@ export function createTelegramController(deps: {
       return;
     }
 
-    bumpInterruptGeneration(targetKey(chatId, messageThreadId));
+    interruptPending(targetKey(chatId, messageThreadId));
     await deps.transport.sendText(chatId, "⏹️ Interrupt requested.", messageThreadId, sourceMessageId);
     if (!isCurrent() || deps.getSession() !== session) return;
     const abortResult = (session as any).abort?.();
@@ -1071,18 +1068,40 @@ export function createTelegramController(deps: {
     }
   };
 
-  const submitText = async (text: string, chatId: number, replaceMessageId?: number, messageThreadId?: number, sourceMessageId?: number) => {
+  const submitText = async (text: string | Promise<string>, chatId: number, replaceMessageId?: number, messageThreadId?: number, sourceMessageId?: number) => {
     // Chain behind the previous prompt for this chat/thread so multiple
     // messages are delivered to the main thread in order.
     const key = targetKey(chatId, messageThreadId);
-    const generation = getInterruptGeneration(key);
+    const interrupted = getInterruptSignal(key);
     const task = getOrCreateTail(key)
-      .then(() => {
-        if (!isCurrent() || generation !== getInterruptGeneration(key)) return;
-        return runPrompt(text, chatId, replaceMessageId, messageThreadId, sourceMessageId);
+      .then(() => text)
+      .then((prompt) => {
+        if (!isCurrent() || interrupted.aborted) return;
+        return runPrompt(prompt, chatId, replaceMessageId, messageThreadId, sourceMessageId);
       })
       .catch((err) => reportPromptFailure("prompt-delivery", chatId, messageThreadId, sourceMessageId, err));
     setTail(key, task);
+  };
+
+  /** Saves the files of a message and says in Telegram which could not be saved; returns what the model is told about them. */
+  const saveIncomingMedia = async (message: TelegramMessage, chatId: number, messageThreadId?: number, sourceMessageId?: number): Promise<string> => {
+    const save = deps.saveIncomingTelegramAttachment;
+    const incomingMedia = extractTelegramMediaEntries(message);
+    if (!save || incomingMedia.length === 0) return buildTelegramIncomingMediaSummary(message);
+    const interrupted = getInterruptSignal(targetKey(chatId, messageThreadId));
+    const results = await Promise.allSettled(incomingMedia.map((media) => save(media.fileId, media.fileName, media.type, interrupted)));
+    const savedLines: string[] = [];
+    const failedLines: string[] = [];
+    results.forEach((result, i) => {
+      const media = incomingMedia[i];
+      if (result.status === "fulfilled") savedLines.push(formatSavedIncomingAttachmentLine(media.type, media.fileName, result.value));
+      else failedLines.push(formatIncomingAttachmentErrorLine(media.type, media.fileName,
+        result.reason instanceof Error ? result.reason.message : String(result.reason)));
+    });
+    if (failedLines.length > 0 && isCurrent() && !interrupted.aborted) {
+      await deps.transport.sendText(chatId, formatIncomingAttachmentFailureNotice(failedLines), messageThreadId, sourceMessageId).catch(ctrlLog.swallow("warn", "sendText media failure notice failed", { chatId, messageThreadId }));
+    }
+    return `[telegram attachment]\n${[...savedLines, ...failedLines].join("\n")}`;
   };
 
   // §4.5 rule 6: a command arriving while a dialog is still waiting is the remote user
@@ -1611,37 +1630,8 @@ export function createTelegramController(deps: {
         return;
       }
 
-      const mediaSummary = buildTelegramIncomingMediaSummary(message);
-      const hasMediaInput = mediaSummary.length > 0;
+      const hasMediaInput = buildTelegramIncomingMediaSummary(message).length > 0;
       const hasTextInput = message.text !== undefined || message.caption !== undefined;
-      const incomingMedia = hasMediaInput ? extractTelegramMediaEntries(message) : [];
-      const downloadedMediaLines: string[] = [];
-      const failedMediaLines: string[] = [];
-      if (deps.saveIncomingTelegramAttachment && incomingMedia.length > 0) {
-        const mediaSaveResults = await Promise.allSettled(
-          incomingMedia.map((attachment) => deps.saveIncomingTelegramAttachment!(
-            attachment.fileId,
-            attachment.fileName,
-            attachment.type,
-          )),
-        );
-        if (!isCurrent()) return;
-        for (let i = 0; i < incomingMedia.length; i++) {
-          const media = incomingMedia[i];
-          const saveResult = mediaSaveResults[i];
-          if (saveResult.status === "fulfilled") {
-            downloadedMediaLines.push(formatSavedIncomingAttachmentLine(media.type, media.fileName, saveResult.value));
-          } else {
-            const reason = saveResult.reason instanceof Error ? saveResult.reason.message : String(saveResult.reason);
-            failedMediaLines.push(formatIncomingAttachmentErrorLine(media.type, media.fileName, reason));
-          }
-        }
-        if (failedMediaLines.length > 0) {
-          await deps.transport.sendText(chatId, formatIncomingAttachmentFailureNotice(failedMediaLines), messageThreadId, sourceMessageId).catch(ctrlLog.swallow("warn", "sendText media failure notice failed", { chatId, messageThreadId }));
-        }
-      }
-      if (!isCurrent()) return;
-      const hasPromptInput = hasTextInput || hasMediaInput;
       if (hasTextInput) {
         const wasSensitive = deps.ui.isSensitiveInput(chatId, replyToInput, messageThreadId);
         const inputResult = deps.ui.resolveInput(chatId, rawText, replyToInput, false, messageThreadId);
@@ -1650,6 +1640,8 @@ export function createTelegramController(deps: {
           return;
         }
       }
+      // A command is for Pi, whatever is open. A path (`/srv/x`) only looks like one: it goes on below.
+      if (trimmed && await tryHandleSlashCommand(text, chatId, messageThreadId, sourceMessageId)) return;
       // Only now does a mirrored host dialog get the text (§4.5.1): in the terminal this
       // same message would be a search term or a typed answer. A prompt the plugin raised
       // in this chat is answered above - it waits on a Telegram keyboard *here*, while the
@@ -1663,7 +1655,7 @@ export function createTelegramController(deps: {
         purpose: dialogSession?.pendingInput?.purpose ?? null,
         modelKind: (dialogSession?.model as { kind?: string } | undefined)?.kind ?? null,
       });
-      if (dialogSession !== undefined && message.text !== undefined && !isDialogExemptText(rawText)) {
+      if (dialogSession !== undefined && message.text !== undefined) {
         const result = dialogBroker.handleText(dialogSession, rawText, message.message_id);
         if (result.handled) {
           if (result.toast !== undefined) {
@@ -1685,33 +1677,27 @@ export function createTelegramController(deps: {
           return;
         }
       }
-      if (hasPromptInput) {
-        const mediaBlock = (() => {
-          if (!hasMediaInput) return "";
-          const statusLines = [...downloadedMediaLines, ...failedMediaLines];
-          // With per-attachment save results the summary lines would only repeat them.
-          const body = statusLines.length > 0 ? `[telegram attachment]\n${statusLines.join("\n")}` : mediaSummary;
-          return `\n\n${body}`;
-        })();
-        const handled = trimmed ? await tryHandleSlashCommand(text, chatId, messageThreadId, sourceMessageId) : false;
-        if (!handled) {
-          if (!bridge.isAvailable() && chatNeedsBridge()) {
-            await deps.transport.sendText(chatId, bridgeOutageNotice(), messageThreadId, sourceMessageId)
-              .catch(ctrlLog.swallow("warn", "sendText bridge outage notice failed", { chatId }));
-            return;
-          }
-          const parsed = parseLeadingCommand(text);
-          const basePrompt = parsed
-            ? `/${parsed.name.replace(/_/g, "-")}${parsed.args ? ` ${parsed.args}` : ""}`
-            : trimmed || "";
-          const promptText = `${basePrompt}${mediaBlock}`.trim();
-          const quotedBlock = buildTelegramReplyContextBlock(message);
-          const finalPrompt = quotedBlock
-            ? `${quotedBlock}\n\n[telegram message]\n${promptText}`.trim()
-            : promptText;
-          await submitText(finalPrompt, chatId, undefined, messageThreadId, sourceMessageId);
-        }
+      if (!hasTextInput && !hasMediaInput) return;
+      if (!bridge.isAvailable() && chatNeedsBridge()) {
+        await deps.transport.sendText(chatId, bridgeOutageNotice(), messageThreadId, sourceMessageId)
+          .catch(ctrlLog.swallow("warn", "sendText bridge outage notice failed", { chatId }));
+        return;
       }
+      const parsed = parseLeadingCommand(text);
+      const basePrompt = parsed
+        ? `/${parsed.name.replace(/_/g, "-")}${parsed.args ? ` ${parsed.args}` : ""}`
+        : trimmed || "";
+      const quotedBlock = buildTelegramReplyContextBlock(message);
+      const finalPrompt = (mediaBlock: string): string => {
+        const promptText = `${basePrompt}${mediaBlock}`.trim();
+        return quotedBlock ? `${quotedBlock}\n\n[telegram message]\n${promptText}`.trim() : promptText;
+      };
+      if (!hasMediaInput) return submitText(finalPrompt(""), chatId, undefined, messageThreadId, sourceMessageId);
+      // Files take a while to download. Their message takes its place in the queue before that, so that
+      // a text sent after it is not handled first.
+      const prompt = saveIncomingMedia(message, chatId, messageThreadId, sourceMessageId).then((block) => finalPrompt(`\n\n${block}`));
+      await submitText(prompt, chatId, undefined, messageThreadId, sourceMessageId);
+      await prompt;
     },
 
     async runCommand(name, args, chatId, messageThreadId, sourceMessageId) {

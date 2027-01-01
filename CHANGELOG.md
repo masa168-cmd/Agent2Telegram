@@ -2,6 +2,14 @@
 
 ## [Unreleased]
 
+- Pi: a saved `/context-budget` also applies to the session that `/new` from Telegram starts. That session, and a `/fork` after it, took themselves for part of the old session's Telegram command and refused the budget: only the terminal said so ("上下文预算未应用…"), and Pi went on with the model's full window and compacted much later. Without a `/new` before them, `/clone`, `/reload`, `/resume`, `/fork` and `/cd` were not affected.
+
+- Pi: a path typed in the topic answers the dialog that asks for it. After a bare `/cd`, `/srv/project` was taken for an unknown command and went to the model. Now only real commands pass a waiting dialog; any other text is its answer, or gets the "A dialog is waiting in the terminal…" notice when the dialog takes no text.
+
+- Pi: what is sent after Pi was killed, before the gateway notices (up to 10 s), is no longer handed to the dead connection: the topic says how many messages were not handled. That includes one handed over at that very moment, or to a Pi that is frozen (noticed after about 90 s at the latest). A Pi that is still running gets what came in meanwhile with its next poll.
+
+- Pi: a text sent right after a photo or file waits until that is downloaded; it used to be handled first. A download that takes over 2 minutes has failed: the topic says so, and the text goes on. Commands and answers to dialogs do not wait, and `/stop` ends the download too. A caption that is a command or such an answer is handled at once, without downloading the file.
+
 - Pi: messages sent while Pi replaces its session are no longer lost. After `/new`, `/clone`, `/reload`, `/cd <folder>`, `/resume` or `/fork`, from Telegram or in the terminal, what came next used to vanish, and two `/new` in a row could lock the directory out for over a minute ("此目录已有另一个 Pi 会话接入…"). The plugin now holds what follows such a command (3 to 10 s; `/stop` and button taps pass) and hands it back with its goodbye; the gateway keeps it, with the topic, for the next session of the same Pi, which handles it in order. When the switch is cancelled, the session that stays handles it. When no session follows in that directory within 10 s (always so after a `/cd`), the topic says how many messages were not handled, as it now does for any Pi session that is dropped with messages waiting. `/close` takes the optional fields `replaced` and `unhandled`, and the `/open` reply says `handover: true`; an older plugin or gateway on the other side behaves as before. The first messages of a session no longer overtake each other.
 
 - `/context-budget` opens from Telegram. The title of its model list contained "登录", so the topic took it for a login dialog and held it back. The title is reworded; the login filter is unchanged.

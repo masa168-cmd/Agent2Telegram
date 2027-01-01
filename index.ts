@@ -22,7 +22,7 @@ import { createForumTelegramTransport } from "./lib/pi/forum-transport.ts";
 import { canonicalCwd, forumTopicName, sameForumTarget } from "./lib/core/forum-binding.ts";
 import { deliverPendingNotices } from "./lib/core/pending-notices.ts";
 import { initLogger, log, type LogLevel } from "./lib/core/logger.ts";
-import { getCurrentTelegramTurn } from "./lib/core/turn-context.ts";
+import { getCurrentTelegramTurn, runOutsideTelegramTurn } from "./lib/core/turn-context.ts";
 
 import { registerAllCommands } from "./lib/pi/commands/register.ts";
 import { registerTgMenuCommand } from "./lib/pi/commands/tg-menu.ts";
@@ -42,6 +42,8 @@ type TelegramPlusRuntimeState = {
 };
 
 const TELEGRAM_PLUS_RUNTIME_STATE = Symbol.for("pi-telegram-plus-ex.runtime-state");
+/** What is sent after a file waits for it: a download that takes longer than this has failed. */
+const FILE_DOWNLOAD_TIMEOUT_MS = 120_000;
 
 function getTelegramPlusRuntimeState(): TelegramPlusRuntimeState {
   const g = globalThis as typeof globalThis & Record<symbol, TelegramPlusRuntimeState | undefined>;
@@ -336,7 +338,7 @@ export default function piTelegramPlusEx(rawPi: ExtensionAPI): void {
     ui,
     authorizeUser,
     telegramCommands,
-    saveIncomingTelegramAttachment: async (fileId, fileName, kind) => {
+    saveIncomingTelegramAttachment: async (fileId, fileName, kind, interrupted) => {
       const token = config.botToken;
       if (!token) {
         throw new Error("Telegram bot token is not configured");
@@ -350,9 +352,10 @@ export default function piTelegramPlusEx(rawPi: ExtensionAPI): void {
         }
       };
       ensureCurrent();
-      const fileInfo = await getTelegramFile(token, fileId, undefined, apiBase);
+      const signal = AbortSignal.any([interrupted, AbortSignal.timeout(FILE_DOWNLOAD_TIMEOUT_MS)]);
+      const fileInfo = await getTelegramFile(token, fileId, signal, apiBase);
       ensureCurrent();
-      const data = await downloadTelegramFile(token, fileInfo.file_path, undefined, apiBase);
+      const data = await downloadTelegramFile(token, fileInfo.file_path, signal, apiBase);
       ensureCurrent();
       const uploadDir = incomingUploadDir(cwd);
       await mkdir(uploadDir, { recursive: true, mode: 0o700 });
@@ -533,7 +536,8 @@ export default function piTelegramPlusEx(rawPi: ExtensionAPI): void {
     return goodbye;
   }
 
-  pi.on("session_start", async (_event, ctx) => {
+  // Pi starts the session that Telegram's /new asked for from inside that command: this session is not part of it.
+  pi.on("session_start", (_event, ctx) => runOutsideTelegramTurn(async () => {
     sessionContext = ctx;
     // Only the main session reaches this handler (sub-agents are filtered by
     // mainOnlyEvents), so it takes over the process runtime from any earlier one.
@@ -594,7 +598,7 @@ export default function piTelegramPlusEx(rawPi: ExtensionAPI): void {
     lastStatusError = tuiBridge.isAvailable() || !isOmpHost() ? undefined : `TUI bridge unavailable: ${tuiBridge.getHost()}`;
     heartbeat.startStatusHeartbeat(refreshStatus);
     refreshStatus();
-  });
+  }));
 
   pi.on("model_select", (_event, ctx) => {
     try { contextBudget.modelSelected(ctx); }

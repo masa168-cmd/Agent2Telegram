@@ -134,6 +134,8 @@ type Session = OpenRequest & {
   threadId?: number;
   queue: GatewayEvent[];
   waiter?: (events: GatewayEvent[]) => void;
+  /** What its last poll was answered with: surely received only once it polls again. */
+  handed: GatewayEvent[];
   lastSeenAt: number;
   /** When it was replaced, or its poll connection broke without an answer (only for a rich session without a pid). */
   lostAt?: number;
@@ -339,7 +341,7 @@ export class BotGateway {
       if (replaces || sameClaude || this.isGone(other)) { this.drop(other); continue; }
       return { ok: false, reason: `此目录已有另一个 ${this.label} 会话接入 Telegram；同一目录只接一个会话。` };
     }
-    const session: Session = { ...request, cwd, threadId, queue, lastSeenAt: this.now(),
+    const session: Session = { ...request, cwd, threadId, queue, handed: [], lastSeenAt: this.now(),
       messageIds: previous?.messageIds ?? new Set() };
     if (previous) this.drop(previous, false);
     this.sessions.set(request.connId, session);
@@ -373,27 +375,30 @@ export class BotGateway {
   ): Promise<{ events: GatewayEvent[] } | { unknown: true }> {
     const session = this.sessions.get(connId);
     if (!session || session.replaced) return Promise.resolve({ unknown: true });
+    session.handed = [];
     if (this.disabledNow(session)) return Promise.resolve({ unknown: true });
     session.lastSeenAt = this.now();
     session.lostAt = undefined;
     for (const id of messageIds) if (Number.isSafeInteger(id) && id > 0) session.messageIds.add(id);
     while (session.messageIds.size > 256) session.messageIds.delete(session.messageIds.values().next().value!);
     session.waiter?.([]);
-    if (session.queue.length > 0) return Promise.resolve({ events: session.queue.splice(0) });
+    if (session.queue.length > 0) return Promise.resolve({ events: session.handed = session.queue.splice(0) });
     return new Promise(done => {
       const timer = setTimeout(() => finish([]), timeoutMs);
       const finish = (events: GatewayEvent[]) => {
         clearTimeout(timer);
         if (session.waiter === finish) session.waiter = undefined;
         session.lastSeenAt = this.now();
+        session.handed = events;
         done({ events });
       };
       session.waiter = finish;
-      // With a pid the process answers this; without one, a broken connection is the first sign.
-      if (this.rich && session.pid === undefined) left?.addEventListener("abort", () => {
+      // The client is gone: what comes in now waits in the queue, for its next poll or for `drop` to report.
+      // Without a pid this is also the first sign that the session itself is gone.
+      if (this.rich) left?.addEventListener("abort", () => {
         if (session.waiter !== finish) return;
         finish([]);
-        session.lostAt = this.now();
+        if (session.pid === undefined) session.lostAt = this.now();
       }, { once: true });
     });
   }
@@ -410,6 +415,7 @@ export class BotGateway {
     session.queue = [...unhandled.map(update => ({ type: "update" as const, update })), ...session.queue]
       .sort((a, b) => order(a) - order(b));
     if (!replaced) return this.drop(session);
+    session.handed = []; // it hands those back itself
     session.replaced = true;
     session.lostAt = this.now();
   }
@@ -464,7 +470,7 @@ export class BotGateway {
     if (!removeFromMap) return;
     if (this.sessions.get(session.connId) === session) this.sessions.delete(session.connId);
     // Messages it did not take any more: nobody handled them, so say so.
-    const unread = session.queue.filter(e => e.type === "update" && e.update.message).length;
+    const unread = [...session.handed, ...session.queue].filter(e => e.type === "update" && e.update.message).length;
     if (unread > 0) {
       void this.noticeTo(session, `${this.label} 会话已断开，有 ${unread} 条消息没有处理，请重新发送。`).catch(() => undefined);
     }

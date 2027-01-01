@@ -1,5 +1,5 @@
 import { describe, expect, it, vi } from "vitest";
-import { createTelegramController } from "../controller.ts";
+import { createTelegramController, type TelegramCommandHandler } from "../controller.ts";
 import { CommandGateway } from "../tui/gateway.ts";
 import { DialogBroker } from "../tui/broker.ts";
 import type { DialogSession } from "../tui/model.ts";
@@ -73,6 +73,7 @@ function createBridge(overrides: Partial<TuiBridgeAdapter> = {}): TuiBridgeAdapt
 function createHarness(options: {
   session?: CapturedAgentSession;
   bridge?: TuiBridgeAdapter;
+  telegramCommands?: Map<string, TelegramCommandHandler>;
 } = {}) {
   const calls: Call[] = [];
   const transport = createTransport(calls);
@@ -90,7 +91,7 @@ function createHarness(options: {
     authorizeUser: async () => true,
     setActiveChatId: async () => undefined,
     getBotUsername: () => "test-bot",
-    telegramCommands: new Map(),
+    telegramCommands: options.telegramCommands ?? new Map(),
     getActiveTurn: () => undefined,
     beginTelegramTurn: (chatId: number, replaceMessageId?: number) => ({
       chatId,
@@ -275,14 +276,36 @@ describe("chat text while a host dialog holds the focus", () => {
     }
   });
 
-  it.each(["/stop", "/status"])("keeps %s off the dialog-text path", async (text) => {
+  it.each(["/srv/project", "/tmp", "/srv/my project/x"])("hands %s to the dialog that asked for a path", async (text) => {
+    const session = {
+      ...noTextSession("Working directory"),
+      model: { kind: "input", title: "Working directory", secret: false },
+    } as unknown as DialogSession;
+    const sessionFor = vi.spyOn(DialogBroker.prototype, "sessionFor").mockReturnValue(session);
+    const handleText = vi.spyOn(DialogBroker.prototype, "handleText").mockReturnValue({ handled: true });
+    try {
+      const harness = createHarness();
+      await harness.controller.handleMessage(message(76, text));
+
+      expect(handleText).toHaveBeenCalledWith(session, text, 76);
+      await new Promise((resolve) => setTimeout(resolve, 20));
+      expect(harness.session.prompt).not.toHaveBeenCalled();
+    } finally {
+      sessionFor.mockRestore();
+      handleText.mockRestore();
+    }
+  });
+
+  it.each(["/stop", "/status", "/status@test-bot"])("keeps %s off the dialog-text path", async (text) => {
     const session = noTextSession();
     const sessionFor = vi.spyOn(DialogBroker.prototype, "sessionFor").mockReturnValue(session);
     const handleText = vi.spyOn(DialogBroker.prototype, "handleText").mockReturnValue({ handled: false });
     try {
-      const harness = createHarness();
+      const status = vi.fn(async () => undefined);
+      const harness = createHarness({ telegramCommands: new Map([["status", status]]) });
       await harness.controller.handleMessage(message(73, text));
 
+      if (text !== "/stop") await vi.waitFor(() => expect(status).toHaveBeenCalledTimes(1));
       expect(handleText).not.toHaveBeenCalled();
       expect(sawNotice(harness.calls)).toBe(false);
     } finally {

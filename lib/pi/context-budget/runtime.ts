@@ -39,7 +39,7 @@ export class ContextBudgetRuntime {
     const session = this.deps.getSession();
     if (!session?.settingsManager || typeof session.settingsManager.getCompactionSettings !== "function"
       || typeof session.settingsManager.getCompactionReserveTokens !== "function"
-      || !this.deps.supported()) throw new Error("预算需要 Pi 1.4.0 的有效会话桥接；未应用，请通过 SSH 检查加载状态。");
+      || !this.deps.supported()) throw new Error("预算需要 Pi 1.4.0 或 1.5.0 的有效会话桥接；未应用，请通过 SSH 检查加载状态。");
     const lease = { ctx, session, cwd: ctx.cwd, id: ctx.sessionManager.getSessionId(), epoch: this.epoch,
       currentOperation: this.deps.captureOperation() };
     this.assertCurrent(lease);

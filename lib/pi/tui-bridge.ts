@@ -6,7 +6,7 @@ import { SUPPORTED_OMP_VERSIONS } from "./tui/adapters/utils.ts";
 const bridgeLog = log.child("tui-bridge");
 
 /** The only host versions this plugin supports (§0.1): anything else refuses to start. */
-export const SUPPORTED_PI_VERSION = "1.4.0";
+export const SUPPORTED_PI_VERSIONS: readonly string[] = ["1.4.0", "1.5.0"];
 
 export type TuiHost = "pi" | "omp" | "unknown";
 
@@ -165,9 +165,9 @@ function unsupportedVersionReason(ompVersion: string | undefined, piVersion: str
       ? undefined
       : `Unsupported OMP version ${ompVersion}; requires 18.12.x`;
   }
-  return piVersion === SUPPORTED_PI_VERSION
+  return piVersion !== undefined && SUPPORTED_PI_VERSIONS.includes(piVersion)
     ? undefined
-    : `Unsupported pi version ${piVersion ?? "unknown"}; requires ${SUPPORTED_PI_VERSION}`;
+    : `Unsupported pi version ${piVersion ?? "unknown"}; requires ${SUPPORTED_PI_VERSIONS.join(" or ")}`;
 }
 
 function patchMethod(prototype: HostObject, name: string, host: TuiHost): boolean {

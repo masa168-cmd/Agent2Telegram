@@ -16,7 +16,7 @@ export function planRestart(ctx: Pick<ExtensionCommandContext, "cwd" | "isIdle" 
   env: NodeJS.ProcessEnv = process.env, canExit: () => boolean = canRequestHostShutdown): { error: string } | { job: RestartJob } {
   const pane = env.TMUX_PANE;
   if (!env.TMUX || !pane || !/^%\d+$/.test(pane)) return { error: "此 Pi 不在 tmux 窗格里运行，无法自动重启。请在 SSH 中手动重启。" };
-  if (!canExit()) return { error: "未拿到 Pi 的退出接口（需 Pi 1.4.0 且进程启动时已加载本插件），无法自动重启。请在 SSH 中手动重启。" };
+  if (!canExit()) return { error: "未拿到 Pi 的退出接口（需 Pi 1.4.0 或 1.5.0 且进程启动时已加载本插件），无法自动重启。请在 SSH 中手动重启。" };
   const sessionFile = ctx.sessionManager.getSessionFile();
   if (!sessionFile) return { error: "当前会话没有保存文件（--no-session），重启后无法恢复。" };
   // Pi 1.4.0 writes a new session file only after the first real message.

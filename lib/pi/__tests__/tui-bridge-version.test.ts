@@ -73,12 +73,19 @@ describe("installTuiBridge version gate", () => {
     expect(patched(holders.pi, "init")).toBe(true);
   });
 
+  it("patches the pi entry points on pi 1.5.0", async () => {
+    mockHosts({ piVersion: "1.5.0" });
+    const mod = await installFresh();
+    expect(mod.tuiBridge.getUnsupportedReason()).toBeUndefined();
+    expect(patched(holders.pi, "setupEditorSubmitHandler")).toBe(true);
+  });
+
   it("refuses an unsupported pi version and installs no patches", async () => {
     mockHosts({ piVersion: "1.3.0" });
     const mod = await installFresh();
     const reason = mod.tuiBridge.getUnsupportedReason();
     expect(reason).toContain("1.3.0");
-    expect(reason).toContain("1.4.0");
+    expect(reason).toContain("1.4.0 or 1.5.0");
     expect(patched(holders.pi, "setupEditorSubmitHandler")).toBe(false);
     expect(patched(holders.pi, "init")).toBe(false);
     expect(patched(holders.pi, "run")).toBe(false);

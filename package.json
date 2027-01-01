@@ -49,7 +49,7 @@
     "url": "https://github.com/masa168-cmd/pi-telegram-plus-ex"
   },
   "peerDependencies": {
-    "@earendil-works/pi-coding-agent": "1.4.0",
+    "@earendil-works/pi-coding-agent": "1.4.0 || 1.5.0",
     "typebox": "*"
   },
   "peerDependenciesMeta": {

@@ -10,7 +10,7 @@ import type { GatewayClientDeps, GatewayOpen } from "../gateway-client.ts";
 import extension from "../../../index.ts";
 
 // The agent2telegram gateway, faked: the test says when it connects and which updates it hands over.
-type FakeGateway = { deps: GatewayClientDeps; open?: GatewayOpen; stopped: boolean; buttons: number[] };
+type FakeGateway = { deps: GatewayClientDeps; open?: GatewayOpen; stopped: boolean; replaced?: boolean; buttons: number[] };
 const mock = vi.hoisted(() => ({ session: undefined as any, gateway: undefined as FakeGateway | undefined,
   goodbye: undefined as Promise<void> | undefined,
   /** Set: this Pi hands over no session object and no terminal, for this reason. */ gap: undefined as string | undefined }));
@@ -27,9 +27,10 @@ vi.mock("../tui-bridge.ts", async importOriginal => ({ ...await importOriginal<t
     isEditorFocused: () => true, isInteractiveFocus: () => false, onLocalSubmit: () => () => {} } }));
 vi.mock("../gateway-client.ts", async importOriginal => ({ ...await importOriginal<typeof import("../gateway-client.ts")>(),
   GatewayClient: class {
-    constructor(deps: GatewayClientDeps) { mock.gateway = { deps, stopped: false, buttons: [] }; }
+    private readonly fake: FakeGateway;
+    constructor(deps: GatewayClientDeps) { this.fake = mock.gateway = { deps, stopped: false, buttons: [] }; }
     start(open: GatewayOpen) { mock.gateway!.open = open; }
-    stop() { mock.gateway!.stopped = true; return mock.goodbye ?? Promise.resolve(); }
+    stop(replaced?: boolean) { Object.assign(this.fake, { stopped: true, replaced }); return mock.goodbye ?? Promise.resolve(); }
     rememberButton(id: number) { mock.gateway!.buttons.push(id); }
     listSessions() { return Promise.resolve([]); }
   } }));
@@ -135,7 +136,7 @@ async function setup(options: { unpaired?: boolean; gap?: string; readOnly?: boo
     dispatch: async (update: any) => { void mock.gateway!.deps.onUpdate(update).catch(() => undefined); await new Promise(r => setTimeout(r, 10)); },
     gateway: () => mock.gateway!,
     blockFile: () => { blockFile = true; }, fileStarted: () => fileStarted, releaseFile: () => releaseFile?.(),
-    shutdown: async () => { stopped = true; await emit("session_shutdown", { type: "session_shutdown" }); } };
+    shutdown: async (reason?: string) => { stopped = true; await emit("session_shutdown", { type: "session_shutdown", reason }); } };
 }
 const incoming = (update_id: number, text?: string, thread = 11, user = 7) => ({ update_id,
   message: { message_id: 1000 + update_id, from: { id: user }, chat: { id: -100123, type: "supergroup" },
@@ -232,6 +233,12 @@ describe("real extension entry wired to fake Pi and Telegram (offline)", () => {
     expect(f.prompts).toEqual(["read-only hello"]);
     expect(f.texts().some(text => text.includes("发生错误"))).toBe(false);
   });
+  it("runs a session's first messages in order when they come in together, as after /new", async () => {
+    const f = await setup(); // another chat is saved, so the first message has a new one to save
+    for (const [index, text] of ["one", "two", "three"].entries()) void f.gateway().deps.onUpdate(incoming(index + 1, text));
+    await vi.waitFor(() => expect(f.prompts).toHaveLength(3));
+    expect(f.prompts).toEqual(["one", "two", "three"]);
+  });
   it("leaves dialogs to the mirrored terminal when it is available", async () => {
     const f = await setup();
     await f.emit("ui_prompt_start", { type: "ui_prompt_start", kind: "select", title: "选择分支" });
@@ -270,6 +277,21 @@ describe("real extension entry wired to fake Pi and Telegram (offline)", () => {
     expect(exited).toBe(false);
     delivered();
     await exit;
+  });
+  it.each([["new", true], ["reload", true], ["quit", false], [undefined, false]])(
+    "tells the gateway whether another session follows: after %s %s", async (reason, replaced) => {
+    const f = await setup();
+    await f.shutdown(reason);
+    expect(f.gateway()).toMatchObject({ stopped: true, replaced });
+  });
+  it("hands the topic on when a new runtime takes over from one that never heard a shutdown", async () => {
+    const f = await setup(); const first = f.gateway();
+    const next = new Map<string, (event: any, ctx: any) => unknown>();
+    extension({ ...f.pi, on: (name: string, handler: any) => { next.set(name, handler); return () => undefined; } });
+    await next.get("session_start")!({ type: "session_start", reason: "startup" }, f.ctx);
+    expect(first).toMatchObject({ stopped: true, replaced: true });
+    await vi.waitFor(() => expect(f.gateway()).not.toBe(first));
+    await next.get("session_shutdown")!({ type: "session_shutdown", reason: "quit" }, f.ctx);
   });
 });
 

@@ -381,8 +381,8 @@ export default function piTelegramPlusEx(rawPi: ExtensionAPI): void {
     setActiveChatId: async (chatId) => {
       if (config.activeChatId === chatId) return;
       config = { ...config, activeChatId: chatId };
-      await keepCurrentConfig();
-      refreshStatus();
+      // The message does not wait for the disk: the ones behind it would get ahead.
+      void keepCurrentConfig().then(() => refreshStatus());
     },
     getBotUsername: () => config.botUsername,
     getConfig: () => config,
@@ -516,13 +516,13 @@ export default function piTelegramPlusEx(rawPi: ExtensionAPI): void {
   }
 
   let disposed = false;
-  /** Resolves once the gateway has been told that this session is gone. */
-  function disposeRuntime(): Promise<void> {
+  /** Resolves once the gateway has been told that this session is gone; `replaced` by another one of this Pi. */
+  function disposeRuntime(replaced = true): Promise<void> {
     if (disposed) return Promise.resolve();
     disposed = true;
     try { contextBudget.dispose(); }
     catch { sessionContext?.ui.notify("上下文预算退出回退未确认；请通过 SSH 检查实际窗口与阈值。", "error"); }
-    const goodbye = forum.close();
+    const goodbye = forum.close(replaced);
     requestForumSync = () => undefined;
     cancelTelegramCommandRefreshes();
     heartbeat.dispose();
@@ -601,8 +601,9 @@ export default function piTelegramPlusEx(rawPi: ExtensionAPI): void {
     catch (error) { ctx.ui.notify(`上下文预算模型切换未确认：${error instanceof Error ? error.message : "请检查并重载。"}`, "error"); }
   });
 
-  pi.on("session_shutdown", async () => {
-    const goodbye = disposeRuntime();
+  pi.on("session_shutdown", async ({ reason }) => {
+    // No reason (OMP, an older Pi): take it for an exit.
+    const goodbye = disposeRuntime(reason !== undefined && reason !== "quit");
     if (runtimeState.dispose === disposeRuntime) runtimeState.dispose = undefined;
     // Pi exits right after this: without a usable pid the goodbye is what frees the directory at once.
     await goodbye;

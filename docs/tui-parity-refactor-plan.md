@@ -439,6 +439,7 @@ type CommandScope = {
   pi 0.81.1 核对过的字段：`AssistantMessageComponent` 有 `lastMessage`、`hasToolCalls`，没有 `message`；`UserMessageComponent` 只有 `text`，靠构造器名识别。
   **OMP 18.12.5（阶段 0 探测）**：聊天区组件只暴露 `children`，没有 `lastMessage`/`hasToolCalls`/`toolCallId`。观察到的 agent 渲染构造器：`qs`（用户消息）、`_Te`（助手消息）、`Aw`（工具块）、`Ds`（流式组件，且 `c === mode.streamingComponent`）；`j`/`w` 是布局/文本原语，命令输出也会用，不能单独作为排除依据。排除规则用"这组构造器名 + `c === mode.streamingComponent`"；构造器名是压缩后的，跨 OMP 版本会变，契约测试固定 18.12.5 的集合。
 - **每个 scope 最多截获 20 个组件**，超出部分合并为一行"…还有 N 项输出，请在终端查看"。
+- **一次输出最多发 5 条消息**（2027-01-01）：切分后超过 5 条时只发最后 5 条，第一条开头注明完整内容见终端。pi 的 `/changelog` 从旧到新打印全部版本，不限制时约 200 条。
 
 其他规则：
 

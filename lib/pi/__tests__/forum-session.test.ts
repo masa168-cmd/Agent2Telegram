@@ -9,7 +9,7 @@ import { ForumSession, forumBotId, forumTopicName, type ForumDelivery } from "..
 const TOKEN = "123456:fake";
 const CHAT = -1001234567890;
 
-type Fake = { deps: GatewayClientDeps; open?: GatewayOpen; stopped: boolean; buttons: number[] };
+type Fake = { deps: GatewayClientDeps; open?: GatewayOpen; stopped: boolean; replaced?: boolean; buttons: number[] };
 
 function setup(initial: TelegramConfig = { botToken: TOKEN, forumChatId: CHAT, allowedUserId: 7 }) {
   let config: TelegramConfig = { ...initial };
@@ -27,7 +27,7 @@ function setup(initial: TelegramConfig = { botToken: TOKEN, forumChatId: CHAT, a
       clients.push(fake);
       return {
         start: (open: GatewayOpen) => { fake.open = open; },
-        stop: async () => { fake.stopped = true; },
+        stop: async (replaced?: boolean) => { fake.stopped = true; fake.replaced = replaced; },
         rememberButton: (id: number) => { fake.buttons.push(id); },
         listSessions: async () => [],
       };
@@ -138,11 +138,11 @@ describe("ForumSession over the agent2telegram gateway", () => {
     expect(noBot.forum.lastError).toContain("a2t setup pi");
   });
 
-  it("says goodbye on close", async () => {
+  it.each([false, true])("says goodbye on close (replaced by another session: %s)", async replaced => {
     const t = setup();
     await t.forum.prepare(t.ctx());
-    await t.forum.close();
-    expect(t.clients[0]!.stopped).toBe(true);
+    await t.forum.close(replaced);
+    expect(t.clients[0]).toMatchObject({ stopped: true, replaced });
     expect(t.forum.getTarget()).toBeUndefined();
   });
 

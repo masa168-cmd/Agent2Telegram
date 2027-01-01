@@ -180,6 +180,51 @@ describe("command gateway", () => {
     origin.end(scope, "idle");
   });
 
+  it("sends only the last messages of an output too long for the topic, and says so", async () => {
+    vi.useFakeTimers();
+    const transport = fakeTransport();
+    const origin = new OriginTracker({ isEditorFocused: () => true, readDraft: () => "", writeDraft: () => true });
+    const output = new OutputCapture(transport, origin);
+    const chat = { addChild: (_child: unknown) => undefined };
+    (output as unknown as { attach(state: unknown): void }).attach({ host: "pi", mode: {}, chat });
+    const scope = origin.begin({ chatId: 1 }, "changelog", "/changelog", "");
+    output.bind(scope, { chatId: 1, messageId: 9, ackHtml: "<b>▶️ /changelog</b>" });
+    // Like Pi's: every version it ever had, oldest first.
+    const versions = Array.from({ length: 200 }, (_, i) => `## v${i + 1}.\n\n${"- a change\n".repeat(150)}`);
+    chat.addChild({ markdown: versions.join("\n") });
+    await vi.advanceTimersByTimeAsync(1_100);
+
+    expect(transport.sends).toHaveLength(5);
+    expect(transport.sends[0]?.text).toContain("只发最后 5 条；完整内容见终端");
+    expect(transport.sends.slice(1).some((sent) => sent.text.includes("完整内容见终端"))).toBe(false);
+    expect(transport.sends.every((sent) => Buffer.byteLength(sent.text) <= 4096)).toBe(true);
+    const shown = transport.sends.map((sent) => sent.text).join("\n");
+    expect(shown).toContain("v200.");
+    expect(shown).not.toContain("v190.");
+
+    output.finish();
+    await vi.advanceTimersByTimeAsync(20);
+    expect(transport.sends).toHaveLength(6);
+    expect(transport.sends[5]?.text).toContain("✓ Done");
+    origin.end(scope, "idle");
+  });
+
+  it("sends an output of up to five messages whole", async () => {
+    vi.useFakeTimers();
+    const transport = fakeTransport();
+    const origin = new OriginTracker({ isEditorFocused: () => true, readDraft: () => "", writeDraft: () => true });
+    const output = new OutputCapture(transport, origin);
+    const scope = origin.begin({ chatId: 1 }, "hotkeys", "/hotkeys", "");
+    output.bind(scope, { chatId: 1, messageId: 9, ackHtml: "<b>▶️ /hotkeys</b>" });
+    const parts = Array.from({ length: 5 }, (_, i) => `part ${i + 1} ${"x".repeat(3_000)}`);
+    (output as unknown as { push(html: string): void }).push(parts.join("\n\n"));
+    await vi.advanceTimersByTimeAsync(800);
+    expect(transport.sends.map((sent) => sent.text)).toEqual(parts);
+    output.finish();
+    await vi.advanceTimersByTimeAsync(20);
+    origin.end(scope, "idle");
+  });
+
   it("claims every command while enabled, none when disabled", async () => {
     const transport = fakeTransport();
     const origin = new OriginTracker({ isEditorFocused: () => true, readDraft: () => "", writeDraft: () => true });

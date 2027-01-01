@@ -135,13 +135,14 @@ export class ForumSession {
     return this.client?.listSessions() ?? Promise.resolve([]);
   }
 
-  async close(): Promise<void> {
+  /** `replaced`: this Pi goes on with another session, which takes the topic over (/new, /reload …). */
+  async close(replaced = false): Promise<void> {
     const client = this.client;
     this.client = undefined;
     this.threadId = undefined;
     this.ctx = undefined;
     this.identity = undefined;
     this.messageIds.clear();
-    await client?.stop().catch(error => this.deps.onError(error));
+    await client?.stop(replaced).catch(error => this.deps.onError(error));
   }
 }

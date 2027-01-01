@@ -45,7 +45,8 @@ export function registerContextBudgetCommand(pi: Pick<ExtensionAPI, "registerCom
             if (!unlisted.length) throw new Error(message);
             ui.notify(`${message}已保存的规则保留，可单独管理。`, "warning");
           }
-          key = await selectBudgetItem(ui, "上下文预算：已授权/登录模型（仅当前目录）",
+          // No login word in a title: the forum topic holds such dialogs back (isCredentialTitle).
+          key = await selectBudgetItem(ui, "上下文预算：可用模型（仅当前目录）",
             [...keys, ...(unlisted.length ? [MANAGE] : [])]);
           runtime.assertCurrent(lease);
           if (!key) return;

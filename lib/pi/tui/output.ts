@@ -19,6 +19,9 @@ const outputLog = log.child("tui-output");
 const OUTPUT_DEBOUNCE_MS = 700;
 const OUTPUT_EDIT_MS = 1000;
 const MAX_COMPONENTS = 20;
+/** An output too long for the topic shows its end only: Pi's `/changelog`
+ * prints every version it ever had, oldest first (some 200 messages). */
+const MAX_OUTPUT_MESSAGES = 5;
 /** OMP keeps flushing PTY output asynchronously after `setComplete` returns;
  * render the final frame one beat later so that is what we push (3E). */
 const BASH_SETTLE_MS = 300;
@@ -391,7 +394,12 @@ export class OutputCapture {
       } else {
         const body = binding.overflowed ? added : combined;
         if (body) {
-          for (const chunk of splitTelegramHtml(body, 3400)) {
+          const chunks = splitTelegramHtml(body, 3400);
+          const shown = chunks.slice(-MAX_OUTPUT_MESSAGES);
+          if (shown.length < chunks.length) {
+            shown[0] = `<i>…输出太长，只发最后 ${MAX_OUTPUT_MESSAGES} 条；完整内容见终端。</i>\n\n${shown[0]}`;
+          }
+          for (const chunk of shown) {
             await this.transport.sendText(
               binding.telegram.chatId,
               chunk,

@@ -7,6 +7,7 @@ import { registerContextBudgetCommand } from "../commands/context-budget.ts";
 import { ContextBudgetRuntime } from "../context-budget/runtime.ts";
 import { budgetPath, readBudget, saveBudget } from "../context-budget/config.ts";
 import { extensionSelectAdapter } from "../tui/adapters/extension.ts";
+import { isCredentialDialog, isCredentialTitle } from "../forum-policy.ts";
 const roots: string[] = [];
 afterEach(() => { for (const r of roots.splice(0)) rmSync(r, { recursive: true, force: true }); });
 const EDIT = "修改窗口 / 压缩阈值", RESET = "恢复默认（重载后生效）";
@@ -26,12 +27,14 @@ function fixture() {
   const choices: Array<string | undefined> = ["fake/m", EDIT];
   const inputs: Array<string | undefined> = ["1050000", "800000"];
   const pickerFrames: string[][] = [];
+  const pickersHeldBack: string[] = [];
   const ui = { custom: vi.fn(async (factory: any) => {
     const component = await factory({ terminal: { rows: 24 }, requestRender() {} },
       { fg: (_color: string, text: string) => text }, {}, () => {});
     const model = extensionSelectAdapter.read(component, { host: "pi", root: component,
       sendKey: () => false, requestRender() {} });
     if (model.kind !== "select") throw new Error("Budget picker was not recognized by the existing adapter");
+    if (isCredentialDialog(model, component)) pickersHeldBack.push(model.title);
     pickerFrames.push(model.items.map(item => item.label)); component.dispose();
     return choices.shift();
   }), select: vi.fn(async () => choices.shift()), input: vi.fn(async () => inputs.shift()),
@@ -46,7 +49,7 @@ function fixture() {
     captureOperation: () => () => state.valid });
   registerContextBudgetCommand(pi, runtime);
   const handler = pi.registerCommand.mock.calls[0]![1].handler;
-  return { cwd, model, catalog, registry, settings, state, ui, ctx, session, pi, runtime, choices, inputs, pickerFrames, run: (args = "") => handler(args, ctx),
+  return { cwd, model, catalog, registry, settings, state, ui, ctx, session, pi, runtime, choices, inputs, pickerFrames, pickersHeldBack, run: (args = "") => handler(args, ctx),
     notices: () => ui.notify.mock.calls.map((c: any[]) => c[0]).join("\n") };
 }
 
@@ -81,6 +84,18 @@ describe("shared context-budget command, synthetic local/remote UI", () => {
     });
     expect(f.session.model.id).toBe("m");
     expect(f.pickerFrames[0]).toEqual(["fake/m", "fake/other"]);
+  });
+  it("raises no dialog that reads as a login: the forum topic would hold it back", async () => {
+    const f = fixture(); saveBudget(f.cwd, null, { version: 1, models: { "fake/other": { contextWindow: 262144, compactAtTokens: 200000 } } }, () => () => {});
+    f.registry.getAvailable.mockImplementation(() => [f.registry.find("fake", "m")]);
+    await f.run();
+    f.choices.push(MANAGE, "fake/other", RESET); await f.run();
+    expect(f.pickerFrames).toEqual([["fake/m", MANAGE], ["fake/m", MANAGE], ["fake/other"]]);
+    expect(f.pickersHeldBack).toEqual([]);
+    // Pi draws a confirm as one selector titled "title\nmessage".
+    const titles = [...f.ui.select.mock.calls, ...f.ui.input.mock.calls, ...f.ui.confirm.mock.calls]
+      .map((call: any[]) => call.filter(part => typeof part === "string").join("\n"));
+    expect(titles).toHaveLength(6); expect(titles.filter(isCredentialTitle)).toEqual([]);
   });
   it("can remove an obsolete configured model without trying to register it", async () => {
     const f = fixture(); saveBudget(f.cwd, null, { version: 1, models: { "fake/obsolete": { contextWindow: 1050000, compactAtTokens: 800000 } } }, () => () => {});

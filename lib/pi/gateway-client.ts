@@ -22,7 +22,7 @@ export type GatewayState =
 
 type Event = { type: "update"; update: TelegramUpdate } | { type: "log"; text: string } | { type: string };
 type Reply = { ok?: boolean; threadId?: number; reason?: string; notices?: string[]; events?: Event[]; unknown?: boolean;
-  sessions?: GatewaySession[] };
+  handover?: boolean; sessions?: GatewaySession[] };
 export type GatewaySession = { cwd: string; threadId?: number; sessionId?: string; pid?: number };
 
 export type GatewayClientDeps = {
@@ -41,6 +41,18 @@ const RETRY_DOWN_MS = 3_000;
 const RETRY_REFUSED_MS = 5_000;
 /** Registered but no topic yet (no user ID, or the topic could not be made): check again soon. */
 const RETRY_UNPAIRED_MS = 5_000;
+/**
+ * Commands that put another session in this one's place: what the user sends next is meant for
+ * that one. A bare /cd first asks for the folder, so what follows it is the answer.
+ */
+const REPLACES_SESSION = /^\/(?:(?:new|clone|reload)(?:@\w+)?(?:\s|$)|cd(?:@\w+)?\s)/i;
+const STOP = /^\/stop(?:@\w+)?$/i;
+/**
+ * Messages wait until such a command is done: at least this long, as some are only started
+ * here, and at most this long, as it may have opened a dialog that wants typed text.
+ */
+const HOLD_MIN_MS = 3_000;
+const HOLD_MAX_MS = 10_000;
 
 export function postUnix(socketPath: string, path: string, body: Record<string, unknown>, timeoutMs: number): Promise<Reply | undefined> {
   return new Promise(resolve => {
@@ -69,6 +81,12 @@ export class GatewayClient {
   private buttons: number[] = [];
   private lastReason?: string;
   private retryMs?: number;
+  /** Whether the gateway takes back what this session leaves unhandled; an older one does not. */
+  private handover = false;
+  /** The poll on its way, until its events are handed over. */
+  private polling?: Promise<Reply | undefined>;
+  /** Messages waiting to see whether the session is replaced; set while a command may do that. */
+  private held?: TelegramUpdate[];
 
   constructor(private readonly deps: GatewayClientDeps) {}
 
@@ -112,6 +130,7 @@ export class GatewayClient {
       return false;
     }
     this.connected = true;
+    this.handover = reply.handover === true;
     this.lastReason = undefined;
     for (const notice of reply.notices ?? []) this.deps.onNotice?.(notice);
     this.deps.onState({ kind: "connected", threadId: reply.threadId });
@@ -127,8 +146,10 @@ export class GatewayClient {
         continue;
       }
       const messageIds = this.buttons.splice(0);
-      const reply = await this.post("/poll", { messageIds }, POLL_TIMEOUT_MS);
-      if (this.stopped) return;
+      this.polling = this.post("/poll", { messageIds }, POLL_TIMEOUT_MS);
+      const reply = await this.polling;
+      if (this.stopped) return; // stop() hands back what this one brought
+      this.polling = undefined;
       if (reply === undefined) {
         this.buttons.unshift(...messageIds);
         this.refuse("Telegram 网关未运行（a2t status）。");
@@ -137,22 +158,45 @@ export class GatewayClient {
       }
       if (reply.unknown) { this.buttons.unshift(...messageIds); this.connected = false; continue; } // gateway restarted
       for (const event of reply.events ?? []) {
-        // Never wait for the handling: a picker opened by one update waits for a later one.
-        if (event.type === "update" && "update" in event) void this.deps.onUpdate(event.update).catch(() => undefined);
+        if (event.type === "update" && "update" in event) this.hand(event.update);
         else if (event.type === "log" && "text" in event) this.deps.onNotice?.(event.text);
       }
     }
+  }
+
+  private hand(update: TelegramUpdate): void {
+    const text = update.message?.text?.trim() ?? "";
+    // /stop may have to close a dialog of the command; behind a message it is meant for that one.
+    if (this.held && update.message && (this.held.length > 0 || !STOP.test(text))) { this.held.push(update); return; }
+    // Never wait for the handling: a picker opened by one update waits for a later one.
+    const handled = this.deps.onUpdate(update).catch(() => undefined);
+    if (!this.handover || !REPLACES_SESSION.test(text)) return;
+    const held: TelegramUpdate[] = this.held = [];
+    void Promise.race([Promise.all([handled, this.sleep(HOLD_MIN_MS)]), this.sleep(HOLD_MAX_MS)]).then(() => {
+      if (this.stopped) return; // stop() handed them back
+      this.held = undefined;
+      for (const waiting of held) this.hand(waiting);
+    });
   }
 
   async listSessions(): Promise<GatewaySession[]> {
     return (await this.post("/sessions", {}))?.sessions ?? [];
   }
 
-  /** Say goodbye; the gateway drops the session at once. */
-  async stop(): Promise<void> {
+  /**
+   * Say goodbye; the gateway drops the session at once. `replaced`: Pi goes on with another
+   * session, so the gateway keeps the topic and the messages this one did not handle for it.
+   */
+  async stop(replaced = false): Promise<void> {
     if (this.stopped) return;
     this.stopped = true;
-    if (this.connected) await this.post("/close", {}, 2_000);
-    this.connected = false;
+    if (!this.open) return;
+    const goodbye = (unhandled: TelegramUpdate[]) => this.post("/close", { replaced, unhandled }, 2_000);
+    const heard = await goodbye(this.held ?? []);
+    if (!replaced || !heard) return;
+    // That ended the poll on its way, which may still have brought something.
+    const last = await Promise.race([this.polling, this.sleep(2_000)]);
+    const late = (last?.events ?? []).flatMap(event => event.type === "update" && "update" in event ? [event.update] : []);
+    if (late.length > 0) await goodbye(late);
   }
 }

@@ -1,4 +1,4 @@
-import { describe, expect, it, vi } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import type { TelegramUpdate } from "../../core/types.ts";
 import { GatewayClient, type GatewayState } from "../gateway-client.ts";
 
@@ -72,5 +72,120 @@ describe("Pi's gateway client", () => {
     t.client.start({ cwd: "/w", pid: 1 });
     await t.done;
     await vi.waitFor(() => expect(t.requests.some(r => r.path === "/close")).toBe(true));
+  });
+});
+
+describe("Pi's gateway client while Pi replaces the session", () => {
+  afterEach(() => { vi.useRealTimers(); });
+
+  /** A connected client. Polls wait until the test hands something over; commands are done when the test says so. */
+  async function connected(options: { opening?: boolean; handover?: boolean } = {}) {
+    vi.useFakeTimers();
+    const handled: string[] = [];
+    const goodbyes: Array<{ replaced?: unknown; unhandled?: string[] }> = [];
+    const unfinished: Array<() => void> = [];
+    let answerPoll: ((reply: Record<string, unknown>) => void) | undefined;
+    let lastPoll: TelegramUpdate[] = [];
+    let id = 1;
+    const say = (text: string) => ({ ...update(text), update_id: ++id });
+    const tap = (data: string) => ({ update_id: ++id, callback_query: { id: "cb", data } }) as TelegramUpdate;
+    const name = (u: TelegramUpdate) => u.message?.text ?? u.callback_query!.data!;
+    const events = (updates: TelegramUpdate[]) => ({ events: updates.map(u => ({ type: "update", update: u })) });
+    const client = new GatewayClient({
+      socketPath: "/x.sock", connId: "c1", onState: () => undefined,
+      onUpdate: u => { handled.push(name(u)); return name(u) === "/new" ? new Promise(done => { unfinished.push(done); }) : Promise.resolve(); },
+      post: async (path, body) => {
+        if (path === "/open") return options.opening ? new Promise(() => undefined) : { ok: true, threadId: 11, handover: options.handover ?? true };
+        if (path === "/poll") return new Promise(done => { answerPoll = done; });
+        goodbyes.push({ replaced: body.replaced, unhandled: (body.unhandled as TelegramUpdate[] | undefined)?.map(name) });
+        answerPoll?.(events(lastPoll.splice(0))); // as the gateway does: a goodbye ends the waiting poll
+        return {};
+      },
+    });
+    client.start({ cwd: "/w", pid: 1 });
+    await vi.advanceTimersByTimeAsync(0);
+    return { client, handled, goodbyes, say, tap,
+      deliver: async (...updates: TelegramUpdate[]) => { answerPoll!(events(updates)); await vi.advanceTimersByTimeAsync(0); },
+      finishNew: () => unfinished.shift()!(),
+      bringWithLastPoll: (...updates: TelegramUpdate[]) => { lastPoll = updates; } };
+  }
+
+  it.each(["/new", "/new@my_bot", "/clone", "/reload", "/cd ../other"])(
+    "keeps what follows %s and hands it back, in order, when the session goes", async command => {
+    const t = await connected();
+    await t.deliver(t.say(command), t.say("first"));
+    await t.deliver(t.say("second"), t.tap("a button"));
+    await vi.advanceTimersByTimeAsync(2_900);
+    expect(t.handled).toEqual([command, "a button"]);
+    await t.client.stop(true);
+    expect(t.goodbyes).toEqual([{ replaced: true, unhandled: ["first", "second"] }]);
+    await vi.advanceTimersByTimeAsync(20_000);
+    expect(t.handled).toEqual([command, "a button"]);
+  });
+
+  it("handles it here after all when nothing was replaced", async () => {
+    const t = await connected();
+    await t.deliver(t.say("/new"), t.say("first"), t.say("/new"), t.say("second"));
+    await vi.advanceTimersByTimeAsync(5_000);
+    t.finishNew(); // cancelled
+    await vi.advanceTimersByTimeAsync(0);
+    expect(t.handled).toEqual(["/new", "first", "/new"]);
+    await t.client.stop(true); // the second one worked
+    expect(t.goodbyes).toEqual([{ replaced: true, unhandled: ["second"] }]);
+  });
+
+  it("waits 10 s at most: the command may have opened a dialog that wants text", async () => {
+    const t = await connected();
+    await t.deliver(t.say("/new"), t.say("typed answer"));
+    await vi.advanceTimersByTimeAsync(9_999);
+    expect(t.handled).toEqual(["/new"]);
+    await vi.advanceTimersByTimeAsync(1);
+    expect(t.handled).toEqual(["/new", "typed answer"]);
+    await t.deliver(t.say("next"));
+    expect(t.handled).toEqual(["/new", "typed answer", "next"]);
+  });
+
+  it("lets /stop through, but not past a message it should stop", async () => {
+    const t = await connected();
+    await t.deliver(t.say("/new"), t.say("/stop"), t.say("a task"), t.say("/stop@my_bot"));
+    expect(t.handled).toEqual(["/new", "/stop"]);
+    await t.client.stop(true);
+    expect(t.goodbyes).toEqual([{ replaced: true, unhandled: ["a task", "/stop@my_bot"] }]);
+  });
+
+  it("does not hold anything for other messages and commands", async () => {
+    const t = await connected();
+    await t.deliver(t.say("new idea"), t.say("/cwd"), t.say("/newer"), t.say("hi"));
+    await t.deliver(t.say("/cd "), t.say("../typed when asked for it"));
+    expect(t.handled).toEqual(["new idea", "/cwd", "/newer", "hi", "/cd ", "../typed when asked for it"]);
+  });
+
+  it("holds nothing for an older gateway, which would not take it back", async () => {
+    const t = await connected({ handover: false });
+    await t.deliver(t.say("/new"), t.say("right behind it"));
+    expect(t.handled).toEqual(["/new", "right behind it"]);
+  });
+
+  it("hands back what its last poll still brought", async () => {
+    const t = await connected();
+    await t.deliver(t.say("/new"), t.say("waiting"));
+    t.bringWithLastPoll(t.say("late"));
+    await t.client.stop(true);
+    expect(t.goodbyes).toEqual([{ replaced: true, unhandled: ["waiting"] }, { replaced: true, unhandled: ["late"] }]);
+    expect(t.handled).toEqual(["/new"]);
+  });
+
+  it("hands them back as well when Pi quits instead, without waiting for more", async () => {
+    const t = await connected();
+    await t.deliver(t.say("/new"), t.say("waiting"));
+    t.bringWithLastPoll(t.say("late"));
+    await t.client.stop();
+    expect(t.goodbyes).toEqual([{ replaced: false, unhandled: ["waiting"] }]);
+  });
+
+  it("says goodbye while it is still registering, or the next session would be refused", async () => {
+    const t = await connected({ opening: true });
+    await t.client.stop(true);
+    expect(t.goodbyes).toEqual([{ replaced: true, unhandled: [] }]);
   });
 });

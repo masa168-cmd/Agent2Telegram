@@ -890,3 +890,123 @@ describe("BotGateway sessions without a usable pid (Pi in a container)", () => {
     expect(await reply).toMatchObject({ events: [{}] });
   });
 });
+
+describe("BotGateway while Pi replaces its session (/new, /reload …)", () => {
+  const PI = 100;
+  const message = (update_id: number, text: string, threadId = 77) => ({ ...topicMessage(text, threadId), update_id });
+  /** One Pi session (process 100) connected to the topic of /work/alpha. */
+  async function connected(options: Parameters<typeof setup>[1] & { pid?: number } = { pid: PI }) {
+    vi.useFakeTimers();
+    const t = setup(undefined, { rich: true, ...options });
+    const open = (connId: string, { cwd = "/work/alpha", pid = options.pid } = {}) =>
+      t.gateway.open({ connId, cwd, claudeSessionId: `session of ${connId}`, ...(pid === undefined ? {} : { pid }) });
+    const texts = async (connId: string) => {
+      const polled = t.gateway.poll(connId, 0);
+      vi.advanceTimersByTime(0);
+      const reply = await polled;
+      return "events" in reply ? reply.events.flatMap(e => e.type === "update" ? [e.update.message?.text] : []) : reply;
+    };
+    expect(await open("a")).toMatchObject({ ok: true, threadId: 77 });
+    await t.gateway.poll("a", 0); // the "topic created" log
+    return { ...t, open, texts };
+  }
+
+  it.each([["with a pid", PI], ["without one (a container)", undefined]])(
+    "hands the next session what came in meanwhile, once and in order: a Pi %s", async (_name, pid) => {
+    const t = await connected({ pid });
+    const waiting = t.gateway.poll("a", 20_000);
+    t.gateway.close("a", true, [message(2, "held by the old session")]);
+    expect(await waiting).toEqual({ events: [] });
+    await t.gateway.handleUpdate(message(4, "nobody there"));
+    t.gateway.close("a", true, [message(3, "brought by its last poll")]);
+    expect(await t.texts("a")).toEqual({ unknown: true });
+    expect(await t.open("b")).toMatchObject({ ok: true, threadId: 77, handover: true });
+    expect(await t.texts("b")).toEqual(["held by the old session", "brought by its last poll", "nobody there"]);
+    vi.advanceTimersByTime(SESSION_LOST_MS);
+    t.gateway.reap();
+    expect(t.gateway.listSessions()).toEqual([{ cwd: "/work/alpha", threadId: 77, sessionId: "session of b", ...(pid ? { pid } : {}) }]);
+    expect(t.sent).toEqual([]);
+  });
+
+  it("keeps what comes in while the next session's topic is still being checked, also when that one is replaced too", async () => {
+    const t = await connected();
+    t.gateway.close("a", true);
+    let confirm!: () => void;
+    t.api.mockImplementationOnce(() => new Promise<true>(done => { confirm = () => done(true); }));
+    const opening = t.open("b");
+    await vi.waitFor(() => expect(confirm).toBeDefined());
+    await t.gateway.handleUpdate(message(2, "early"));
+    t.gateway.close("b", true);
+    confirm();
+    await opening;
+    expect(await t.open("c")).toMatchObject({ ok: true, threadId: 77 });
+    expect(await t.texts("c")).toEqual(["early"]);
+    expect(t.sent).toEqual([]);
+  });
+
+  it("says how many messages were left when no session follows within 10 s", async () => {
+    const t = await connected();
+    t.gateway.close("a", true, [message(2, "one")]);
+    await t.gateway.handleUpdate(message(3, "two"));
+    vi.advanceTimersByTime(SESSION_LOST_MS - 1);
+    t.gateway.reap();
+    expect(t.sent).toEqual([]);
+    vi.advanceTimersByTime(1);
+    t.gateway.reap();
+    expect(t.gateway.sessionCount).toBe(0);
+    await vi.waitFor(() => expect(t.sent).toEqual([{ chatId: CHAT, threadId: 77, text: "Pi 会话已断开，有 2 条消息没有处理，请重新发送。" }]));
+    await t.gateway.handleUpdate(message(4, "anyone?"));
+    expect(t.sent.at(-1)?.text).toContain("现在没有在线的 Pi 会话");
+  });
+
+  it("says so at once when Pi exits with messages it did not handle", async () => {
+    const t = await connected();
+    t.gateway.close("a", false, [message(2, "held")]);
+    expect(t.gateway.sessionCount).toBe(0);
+    await vi.waitFor(() => expect(t.sent.map(s => s.text)).toEqual(["Pi 会话已断开，有 1 条消息没有处理，请重新发送。"]));
+  });
+
+  it("says so too when the next session is gone before it took them", async () => {
+    let alive = true;
+    const t = await connected({ pid: PI, alive: () => alive });
+    t.gateway.close("a", true, [message(2, "held")]);
+    expect(await t.open("b")).toMatchObject({ ok: true, threadId: 77 });
+    alive = false;
+    t.gateway.reap();
+    expect(t.gateway.sessionCount).toBe(0);
+    await vi.waitFor(() => expect(t.sent.map(s => s.text)).toEqual(["Pi 会话已断开，有 1 条消息没有处理，请重新发送。"]));
+  });
+
+  it("keeps the directory for that Pi: another one is refused, unless the first has exited", async () => {
+    let alive = true;
+    const t = await connected({ pid: PI, alive: pid => pid !== PI || alive });
+    t.gateway.close("a", true);
+    await t.gateway.handleUpdate(message(2, "not for the other Pi"));
+    expect(await t.open("x", { pid: 200 })).toMatchObject({ ok: false, reason: expect.stringContaining("已有另一个 Pi 会话") });
+    alive = false;
+    expect(await t.open("x", { pid: 200 })).toMatchObject({ ok: true, threadId: 77 });
+    expect(await t.texts("x")).toEqual([]);
+    await vi.waitFor(() => expect(t.sent.map(s => s.text)).toEqual(["Pi 会话已断开，有 1 条消息没有处理，请重新发送。"]));
+  });
+
+  it("gives up the old topic as soon as that Pi goes on in another directory (/cd)", async () => {
+    const t = await connected();
+    t.gateway.close("a", true);
+    await t.gateway.handleUpdate(message(2, "still here?"));
+    expect(await t.open("b", { cwd: "/work/beta" })).toMatchObject({ ok: true, threadId: 78 });
+    expect(await t.texts("b")).toEqual([]);
+    await vi.waitFor(() => expect(t.sent).toEqual([{ chatId: CHAT, threadId: 77, text: "Pi 会话已断开，有 1 条消息没有处理，请重新发送。" }]));
+    await t.gateway.handleUpdate(message(3, "and now?"));
+    expect(t.sent.at(-1)).toMatchObject({ threadId: 77, text: expect.stringContaining("现在没有在线的 Pi 会话") });
+  });
+
+  it("names no topic when the old one was deleted and a new one cannot be made", async () => {
+    const t = await connected();
+    t.gateway.close("a", true);
+    t.api.mockRejectedValueOnce(new Error("Bad Request: TOPIC_ID_INVALID"))
+      .mockRejectedValueOnce(new Error("Bad Request: not enough rights"));
+    const reply = await t.open("b");
+    expect(reply).toMatchObject({ ok: true, notices: [expect.stringContaining("not enough rights")] });
+    expect(reply).not.toHaveProperty("threadId");
+  });
+});

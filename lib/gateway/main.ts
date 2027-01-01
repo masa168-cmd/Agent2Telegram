@@ -15,7 +15,7 @@ import { fileURLToPath } from "node:url";
 import { getAgentDir } from "../core/data-dir.ts";
 import { createTelegramTransport, downloadTelegramFile, getTelegramFile, getTelegramUpdates, telegramApi } from "../core/telegram-api.ts";
 import { telegramTokenHash } from "../core/forum-binding.ts";
-import type { BotRecord, TelegramConfig } from "../core/types.ts";
+import type { BotRecord, TelegramConfig, TelegramUpdate } from "../core/types.ts";
 import { BotGateway, type MenuCommand } from "./bot-gateway.ts";
 import { CODEX_COMMANDS, CodexBridge, connectCodex } from "./codex.ts";
 import { a2tCacheDir, agentDataDir } from "../core/a2t-home.ts";
@@ -202,7 +202,8 @@ async function serveAgent(spec: AgentSpec, stopping: () => boolean, onStop: Arra
           const left = new AbortController();
           res.once("close", () => { if (!res.writableFinished) left.abort(); });
           reply = await gateway.poll(connId, POLL_HOLD_MS, ids, left.signal);
-        } else if (req.url === "/close") gateway.close(connId);
+        } else if (req.url === "/close") gateway.close(connId, body.replaced === true,
+          Array.isArray(body.unhandled) ? body.unhandled as TelegramUpdate[] : []);
         else if (req.url === "/sessions") reply = { sessions: gateway.listSessions() };
         else if (req.url === "/turn-start") gateway.turnStarted(connId);
         else if (req.url === "/turn-complete") await gateway.turnCompleted(connId, str(body.answer), body.isAborted === true);

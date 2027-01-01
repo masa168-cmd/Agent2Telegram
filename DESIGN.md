@@ -99,7 +99,7 @@ mods 提供的相关能力（2.1.316 自带类型定义 `claude-code.d.ts` 与 `
 
 - 每个 Agent 一个 Bot、一个论坛群，互不影响；同一个 Agent 在多个目录运行时共用这个 Bot，每个目录一个话题。
 - **一个常驻网关进程** `lib/gateway/main.ts`（systemd --user 服务 `agent2telegram-gateway`，需 linger）为每个已配置的 Agent 各开一个收件循环和一个 Unix socket `<该 Agent 数据目录>/gateway.sock`。它是各 Bot 唯一的拉取者，按启动目录建话题、按话题把消息分给在线会话；话题对照表与收件游标按 Agent 分开保存（Pi：`pi/tg-runtime/<tokenHash>/`；Claude：`claude/runtime/`）。
-- 会话与网关的协议（即 4b 定型的「适配器接口」，见 4.4）：登记 `/open`（连接编号、目录、会话 ID、进程号、tmux 窗格）→ 反复挂起 20 秒取消息 `/poll` → 退出注销 `/close`。在线判断全在网关内存：取消息超时 60 秒或进程已不存在即移除；同一目录只接一个会话，同一会话重新登记会顶替旧连接；网关重启后会话自动重新登记。不用心跳文件、不用选主，自己的进程之间不会出现 409。
+- 会话与网关的协议（即 4b 定型的「适配器接口」，见 4.4）：登记 `/open`（连接编号、目录、会话 ID、进程号、tmux 窗格）→ 反复挂起 20 秒取消息 `/poll` → 退出注销 `/close`。在线判断全在网关内存：取消息超时 60 秒或进程已不存在即移除；Pi 在容器里时不报进程号（`A2T_PID_UNAVAILABLE=1`），改看取消息的连接：断开 10 秒没接回即移除，期间到的消息在话题里报条数；同一目录只接一个会话，同一会话重新登记会顶替旧连接；网关重启后会话自动重新登记。不用心跳文件、不用选主，自己的进程之间不会出现 409。
 - 两种接入方式（`BotGateway` 的 `mode`）：
   - **thin（Claude Code）**：网关解析消息与按钮，向会话发 `prompt / abort / command / usage / restart` 等事件；回复、审批、选择框经 `/turn-complete`、`/prompt`、`/wait` 等由网关代发。只有 `a2t enable claude` 开启过的目录才登记成功。`/restart` 由网关起辅助程序，读 `/proc/<pid>/cmdline` 保留原参数，向同一 tmux 窗格输入 `claude … --resume <会话 ID>`。
   - **rich（Pi）**：网关只校验群与用户，把话题内的原始 update 原样交给 Pi（`{type:"update"}`），Pi 沿用原有处理并**自己直接发送**；按钮回调按话题或 Pi 上报的按钮消息 ID 路由。私聊不操作 Agent，只回一句提示。
@@ -169,11 +169,11 @@ interface AgentAdapter {
 
 按风险从高到低：
 
-1. 依赖 Pi 内部实现（`session-capture` 替换退出处理、`tui/` 读组件内部字段）。拆分改变不了，靠契约测试和版本检查兜底。
+1. 依赖 Pi 内部实现（`session-capture` 替换退出处理、`tui/` 读组件内部字段）。拆分改变不了，靠契约测试兜底；Pi 自 2027-01-01 起不看版本号，逐项检查接口，缺什么停什么（见 `docs/pi.md`「版本与降级」），OMP 仍按版本检查。
 2. 一个 Bot 只给一个 Agent 用。**Claude 侧已实现（4a）**：网关启动时在 `~/.agent2telegram/bots/<token 哈希>.json` 登记归属，归属其他 Agent 或 Pi 运行目录里有存活实例在用这个 Bot 时拒绝接入；网关是唯一拉取者，第一次 409 视为交接 5 秒后重试，持续冲突则通知各会话并每分钟重试。4b 起网关对每个 Agent 都做同样的登记与检查（Pi 也一样）。
 3. `controller.ts` 职责混杂。
 4. ~~路径写死~~：已解决（打包与安装）。入口由 `a2t enable` 生成并指向安装目录，配置集中到 `~/.agent2telegram/`。
-5. `context-budget` 放在 tg 插件里：11-03 决定保留、不移出。它借用插件捕获的 Pi 会话和 Telegram 操作核对来改压缩阈值，且是 Pi 1.4.0 的版本专用适配；移出需另做会话捕获并重新真机验收，功能上没有收益。
+5. `context-budget` 放在 tg 插件里：11-03 决定保留、不移出。它借用插件捕获的 Pi 会话和 Telegram 操作核对来改压缩阈值，且依赖 Pi 自身方法（应用前逐项检查，缺一项就拒绝）；移出需另做会话捕获并重新真机验收，功能上没有收益。
 6. ~~关闭功能用的常量 `PROCESS_MESSAGES_ENABLED`、`STREAM_PREVIEW_ENABLED`，旧代码仍在~~：已解决（11-03）。两个常量连同「⚙️ 过程」合并消息、流式预览的发送/编辑/删除一并删除，合并重复的 `agent_start` 处理；保留「最终答案发送租约」（回复首次流出文本时记录，结束时核对）。删除前先补行为测试。
 7. 界面中英文混用。
 8. ~~遗留：`scripts/e2e/run-e2e-commands.mjs` 未运行~~：已解决（11-03）。`scripts/e2e/` 整套按 4b 前架构编写（Pi 直连 Telegram、私聊模式、模拟 Telegram 无论坛话题），连同 `test:e2e*` 命令一并删除；Pi 与 Telegram 以真机验收为准。`forum-multiprocess.test.ts` 随 4b 删除多实例选主一并删除。

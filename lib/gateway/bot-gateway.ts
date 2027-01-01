@@ -33,7 +33,10 @@ export type OpenRequest = {
   cwd: string;
   /** Claude Code's session id: the one /restart resumes. */
   claudeSessionId?: string;
-  /** Claude Code's process, and its tmux pane when it runs in one. */
+  /**
+   * The agent's process, and its tmux pane when it runs in one. Pi leaves the pid
+   * out when it means nothing on this side (a container, A2T_PID_UNAVAILABLE).
+   */
   pid?: number;
   pane?: string;
   modDir?: string;
@@ -129,6 +132,8 @@ type Session = OpenRequest & {
   queue: GatewayEvent[];
   waiter?: (events: GatewayEvent[]) => void;
   lastSeenAt: number;
+  /** When its poll connection broke without an answer; only for a rich session without a pid. */
+  lostAt?: number;
   typing?: ReturnType<typeof setInterval>;
   /** Rich clients report the button messages they sent, for callbacks that come without a thread. */
   messageIds: Set<number>;
@@ -152,6 +157,8 @@ type Pending = {
 const TYPING_INTERVAL_MS = 4_500;
 /** A session that has not polled for this long is gone (it polls every ≤ 20 s). */
 export const SESSION_STALE_MS = 60_000;
+/** A session without a pid whose poll connection broke: gone unless it is back within this time (it retries after 3 s). */
+export const SESSION_LOST_MS = 10_000;
 const RESTART_NEEDS_TMUX_TEXT = "只有在 tmux 里运行 ctg 时才能用 /restart。Claude Code 没有退出。";
 const PRIVATE_CHAT_TEXT = "请在论坛群里对应目录的话题中和我对话。";
 const NOT_ENABLED_TEXT = "此目录未开启 Telegram（在该目录运行 a2t enable pi、claude 或 codex）。";
@@ -310,8 +317,7 @@ export class BotGateway {
     for (const other of [...this.sessions.values()]) {
       if (other.connId === request.connId || other.cwd !== cwd) continue;
       const sameClaude = !!request.claudeSessionId && other.claudeSessionId === request.claudeSessionId;
-      const otherGone = other.pid !== undefined && !this.alive(other.pid);
-      if (sameClaude || otherGone) { this.drop(other); continue; }
+      if (sameClaude || this.isGone(other)) { this.drop(other); continue; }
       return { ok: false, reason: `此目录已有另一个 ${this.label} 会话接入 Telegram；同一目录只接一个会话。` };
     }
     const previous = this.sessions.get(request.connId);
@@ -340,13 +346,16 @@ export class BotGateway {
 
   /**
    * Long-poll: queued events at once, else wait up to `timeoutMs`. A rich client
-   * also reports the ids of button messages it sent since its last poll.
+   * also reports the ids of button messages it sent since its last poll. `left`
+   * aborts when the client goes away before this poll was answered.
    */
-  poll(connId: string, timeoutMs: number, messageIds: readonly number[] = []): Promise<{ events: GatewayEvent[] } | { unknown: true }> {
+  poll(connId: string, timeoutMs: number, messageIds: readonly number[] = [], left?: AbortSignal,
+  ): Promise<{ events: GatewayEvent[] } | { unknown: true }> {
     const session = this.sessions.get(connId);
     if (!session) return Promise.resolve({ unknown: true });
     if (this.disabledNow(session)) return Promise.resolve({ unknown: true });
     session.lastSeenAt = this.now();
+    session.lostAt = undefined;
     for (const id of messageIds) if (Number.isSafeInteger(id) && id > 0) session.messageIds.add(id);
     while (session.messageIds.size > 256) session.messageIds.delete(session.messageIds.values().next().value!);
     session.waiter?.([]);
@@ -360,6 +369,12 @@ export class BotGateway {
         done({ events });
       };
       session.waiter = finish;
+      // With a pid the process answers this; without one, a broken connection is the first sign.
+      if (this.rich && session.pid === undefined) left?.addEventListener("abort", () => {
+        if (session.waiter !== finish) return;
+        finish([]);
+        session.lostAt = this.now();
+      }, { once: true });
     });
   }
 
@@ -383,12 +398,17 @@ export class BotGateway {
     return true;
   }
 
+  /** Its process ended or, without a pid, its poll connection broke and did not come back. */
+  private isGone(session: Session): boolean {
+    if (session.pid !== undefined) return !this.alive(session.pid);
+    return session.lostAt !== undefined && this.now() - session.lostAt >= SESSION_LOST_MS;
+  }
+
   /** Drop sessions whose agent is gone, that stopped polling (killed without a goodbye), or whose directory was disabled. */
   reap(): void {
     for (const session of [...this.sessions.values()]) {
       if (this.disabledNow(session)) continue;
-      const gone = session.pid !== undefined && !this.alive(session.pid);
-      if (gone || (!session.waiter && this.now() - session.lastSeenAt > SESSION_STALE_MS)) this.drop(session);
+      if (this.isGone(session) || (!session.waiter && this.now() - session.lastSeenAt > SESSION_STALE_MS)) this.drop(session);
     }
   }
 
@@ -412,6 +432,11 @@ export class BotGateway {
     session.waiter?.([]);
     if (!removeFromMap) return;
     if (this.sessions.get(session.connId) === session) this.sessions.delete(session.connId);
+    // Messages that came in after its connection broke: nobody handled them, so say so.
+    const unread = session.lostAt === undefined ? 0 : session.queue.filter(e => e.type === "update" && e.update.message).length;
+    if (unread > 0) {
+      void this.noticeTo(session, `${this.label} 会话已断开，有 ${unread} 条消息没有处理，请重新发送。`).catch(() => undefined);
+    }
     for (const [id, entry] of this.pending) {
       if (entry.connId === session.connId) void this.resolveElsewhere(id).catch(() => undefined);
     }

@@ -118,16 +118,18 @@ export function rightAlignStatusText(text: string, width: number): string {
   return `${" ".repeat(padding)}${text}`;
 }
 
+/** The same footer data with other statuses; whatever else this Pi's footer reads passes through. */
 function createFooterDataView(
   footerData: FooterDataView,
   statuses: ReadonlyMap<string, string>,
 ): FooterDataView {
-  return {
-    getGitBranch: () => footerData.getGitBranch(),
-    getExtensionStatuses: () => statuses,
-    getAvailableProviderCount: () => footerData.getAvailableProviderCount(),
-    onBranchChange: (callback) => footerData.onBranchChange(callback),
-  };
+  return new Proxy(footerData, {
+    get(target, name) {
+      if (name === "getExtensionStatuses") return () => statuses;
+      const value: unknown = Reflect.get(target, name, target);
+      return typeof value === "function" ? value.bind(target) : value;
+    },
+  });
 }
 
 export function renderFooterWithTelegramStatusRight(
@@ -151,7 +153,8 @@ export function renderFooterWithTelegramStatusRight(
     const telegramLine = telegramLines.at(-1);
 
     footerWithData.footerData = createFooterDataView(footerData, otherStatuses);
-    const lines = originalRender.call(footer, width);
+    // A copy: rendered lines belong to the component (readonly since Pi 1.6.0).
+    const lines = [...originalRender.call(footer, width)];
     if (telegramLine !== undefined) {
       lines.splice(Math.min(2, lines.length), 0, rightAlignStatusText(telegramLine, width));
     }
@@ -181,8 +184,17 @@ export function installAlignmentOn(component: unknown): boolean {
 
   const originalRender = prototype.render;
   Object.defineProperty(prototype, ORIGINAL_RENDER_KEY, { value: originalRender });
+  let failed = false;
   prototype.render = function renderWithTelegramStatusRight(width: number): string[] {
-    return renderFooterWithTelegramStatusRight(this as unknown as FooterComponent, originalRender, width);
+    // Runs inside every frame Pi draws: a footer shaped differently is left to Pi.
+    if (!failed) {
+      try { return renderFooterWithTelegramStatusRight(this as unknown as FooterComponent, originalRender, width); }
+      catch (err) {
+        failed = true;
+        footerLog.warn("this Pi's footer is shaped differently; Telegram status alignment disabled", { err });
+      }
+    }
+    return originalRender.call(this as unknown as FooterComponent, width);
   };
   return true;
 }

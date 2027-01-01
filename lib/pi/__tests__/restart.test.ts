@@ -11,7 +11,8 @@ vi.mock("../session-capture.ts", () => ({
   canRequestHostShutdown: () => exit.available,
   requestHostShutdown: () => exit.available && exit.run(),
 }));
-import { chmod, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
+import { existsSync, readFileSync } from "node:fs";
+import { chmod, mkdir, mkdtemp, readdir, readFile, rm, stat, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -71,6 +72,104 @@ describe("/restart planning", () => {
     registerLifecycleCommands({ registerCommand: (name, o) => handlers.set(name, o.handler) });
     expect(handlers.has("quit")).toBe(false); expect(handlers.has("exit")).toBe(false);
     expect(handlers.has("restart")).toBe(true);
+  });
+});
+
+describe("/restart through a launcher (A2T_RESTART_FILE)", () => {
+  afterEach(() => { vi.useRealTimers(); vi.unstubAllEnvs(); exit.available = true; exit.run.mockReset().mockReturnValue(true); });
+
+  /** The plugin inside a container: no tmux, and a marker path its launcher gave it. */
+  async function launched(marker?: string) {
+    const dir = await mkdtemp(join(tmpdir(), "restart-marker-")); dirs.push(dir);
+    const path = marker ?? join(dir, "restart.json");
+    vi.stubEnv("TMUX", ""); vi.stubEnv("TMUX_PANE", ""); vi.stubEnv("A2T_RESTART_FILE", path);
+    spawned.calls.length = 0; exit.run.mockReset().mockReturnValue(true);
+    const handlers = new Map<string, any>();
+    registerLifecycleCommands({ registerCommand: (name, o) => handlers.set(name, o.handler) });
+    const notify = vi.fn();
+    return { dir, path, notify, files: () => readdir(dir),
+      restart: (over: Record<string, unknown> = {}) => handlers.get("restart")("", ctx({ ui: { notify }, ...over })) };
+  }
+
+  it("leaves exactly the agreed marker, readable by its owner only, before Pi exits; no tmux, no helper", async () => {
+    const t = await launched();
+    let atExit = "";
+    exit.run.mockImplementation(() => { atExit = readFileSync(t.path, "utf8"); return true; });
+    await t.restart();
+    expect(exit.run).toHaveBeenCalledTimes(1);
+    expect(atExit).toBe(`{"version":1,"sessionFile":${JSON.stringify(sessionFile)}}\n`);
+    expect((await stat(t.path)).mode & 0o777).toBe(0o600);
+    expect(await t.files()).toEqual(["restart.json"]);
+    expect(spawned.calls).toHaveLength(0);
+    expect(t.notify.mock.calls).toEqual([["正在重启 Pi…", "info"]]);
+  });
+
+  it("replaces a marker a crashed run left behind, and wins over tmux", async () => {
+    const t = await launched();
+    vi.stubEnv("TMUX", tmux.TMUX); vi.stubEnv("TMUX_PANE", tmux.TMUX_PANE);
+    await writeFile(t.path, "old");
+    await t.restart();
+    expect(JSON.parse(await readFile(t.path, "utf8"))).toEqual({ version: 1, sessionFile });
+    expect(spawned.calls).toHaveLength(0);
+  });
+
+  it.each([
+    ["--no-session", { sessionManager: { getSessionFile: () => undefined } }, true, /no-session/],
+    ["a session not yet written to disk", { sessionManager: { getSessionFile: () => "/nonexistent/s.jsonl" } }, true, /尚未写入磁盘/],
+    ["a running task", { isIdle: () => false }, true, /\/stop/],
+    ["queued messages", { hasPendingMessages: () => true }, true, /\/stop/],
+    ["a Pi whose exit is out of reach", {}, false, /退出接口/],
+  ])("leaves no marker and does not exit for %s", async (_name, over, canExit, message) => {
+    const t = await launched();
+    exit.available = canExit;
+    await t.restart(over);
+    expect(t.notify.mock.calls).toEqual([[expect.stringMatching(message), "warning"]]);
+    expect(exit.run).not.toHaveBeenCalled();
+    expect(await t.files()).toEqual([]);
+  });
+
+  it("refuses a marker path that is not absolute", async () => {
+    const t = await launched("restart.json");
+    await t.restart();
+    expect(t.notify).toHaveBeenCalledWith(expect.stringContaining("绝对路径"), "warning");
+    expect(exit.run).not.toHaveBeenCalled();
+  });
+
+  it("does not exit when the marker cannot be written", async () => {
+    const t = await launched(join(tmpdir(), "restart-no-such-dir", "restart.json"));
+    await t.restart();
+    expect(t.notify.mock.calls).toEqual([[expect.stringMatching(/标记写入失败，Pi 未退出/), "error"]]);
+    expect(exit.run).not.toHaveBeenCalled();
+  });
+
+  it("does not exit, and leaves no temporary file, when the marker cannot take its place", async () => {
+    const t = await launched();
+    await mkdir(join(t.path, "busy"), { recursive: true }); // a directory in the marker's place
+    await t.restart();
+    expect(exit.run).not.toHaveBeenCalled();
+    expect(await t.files()).toEqual(["restart.json"]);
+  });
+
+  it.each([
+    ["is unavailable after all", () => false],
+    ["throws", () => { throw new Error("stale"); }],
+  ])("takes the marker back when Pi's exit %s", async (_name, run) => {
+    const t = await launched();
+    exit.run.mockImplementation(run as () => boolean);
+    await t.restart();
+    expect(await t.files()).toEqual([]);
+    expect(t.notify).toHaveBeenLastCalledWith(expect.stringContaining("Pi 未退出，重启已取消"), "error");
+  });
+
+  it("takes the marker back when Pi is still running after 30 s", async () => {
+    vi.useFakeTimers();
+    const t = await launched();
+    await t.restart();
+    vi.advanceTimersByTime(29_999);
+    expect(existsSync(t.path)).toBe(true);
+    vi.advanceTimersByTime(1);
+    expect(existsSync(t.path)).toBe(false);
+    expect(t.notify).toHaveBeenLastCalledWith(expect.stringContaining("30 秒内没有退出"), "error");
   });
 });
 

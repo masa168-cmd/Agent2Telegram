@@ -95,6 +95,7 @@ type HostModule = {
   AgentSession?: AgentSessionConstructor;
   AgentRegistry?: AgentRegistryLike;
   MAIN_AGENT_ID?: string;
+  VERSION?: string;
 };
 
 function isAgentSessionConstructor(value: unknown): value is AgentSessionConstructor {
@@ -119,6 +120,7 @@ async function loadHost(): Promise<HostModule> {
       if ("AgentSession" in loaded && isAgentSessionConstructor(loaded.AgentSession)) host.AgentSession = loaded.AgentSession;
       if ("AgentRegistry" in loaded && isAgentRegistry(loaded.AgentRegistry)) host.AgentRegistry = loaded.AgentRegistry;
       if ("MAIN_AGENT_ID" in loaded && typeof loaded.MAIN_AGENT_ID === "string") host.MAIN_AGENT_ID = loaded.MAIN_AGENT_ID;
+      if ("VERSION" in loaded && typeof loaded.VERSION === "string") host.VERSION = loaded.VERSION;
     }
     return host;
   } catch (error) {
@@ -133,6 +135,8 @@ const HOST: HostModule = await loadHost();
 
 type SessionCaptureState = {
   activeSession?: CapturedAgentSession;
+  /** Takes over while this Pi hands over no usable session object, and why (official-session.ts). */
+  standIn?: { session: CapturedAgentSession; reason: string };
   /** The mode's own shutdown handler, saved before it is replaced; only /restart uses it. */
   hostShutdown?: { session: CapturedAgentSession; run: () => void };
   installed: boolean;
@@ -181,7 +185,44 @@ export function getActiveSession(): CapturedAgentSession | undefined {
   // Registry first: on OMP it is authoritative and stays correct across session
   // replacement, while `state.activeSession` is only ever written by the
   // upstream prototype hook.
-  return resolveSessionFromRegistry() ?? getState().activeSession;
+  return resolveSessionFromRegistry() ?? getState().standIn?.session ?? getState().activeSession;
+}
+
+/** Names one Pi interface this plugin needs and the running Pi does not offer. */
+export function missingPiInterface(name: string): string {
+  return `此 Pi${HOST.VERSION ? `（${HOST.VERSION}）` : ""}缺少接口 ${name}`;
+}
+
+/** Why chat and commands cannot use the captured session object; undefined when they can. */
+function sessionObjectGap(session: CapturedAgentSession | undefined): string | undefined {
+  if (!HOST.AgentSession) return missingPiInterface("AgentSession");
+  if (!session) {
+    return typeof HOST.AgentSession.prototype.bindExtensions === "function"
+      ? "插件在 Pi 启动后才加载，重启 Pi 可恢复"
+      : missingPiInterface("AgentSession.bindExtensions");
+  }
+  const method = (["prompt", "abort"] as const).find((name) => typeof session[name] !== "function");
+  if (method) return missingPiInterface(`AgentSession.${method}`);
+  const runner = session.extensionRunner as Partial<CapturedAgentSession["extensionRunner"]> | undefined;
+  const runnerMethod = (["getUIContext", "getCommand", "createCommandContext"] as const)
+    .find((name) => typeof runner?.[name] !== "function");
+  return runnerMethod && missingPiInterface(`ExtensionRunner.${runnerMethod}`);
+}
+
+/**
+ * Decide at session_start how this session is reached. The prototype hook runs before
+ * that event, so a session object still missing (or unusable) then stays that way:
+ * `create` builds the official-API stand-in. OMP keeps its registry as the only source.
+ */
+export function ensureSession(create: () => CapturedAgentSession): void {
+  const state = getState();
+  const reason = isOmpHost() ? undefined : sessionObjectGap(state.activeSession);
+  state.standIn = reason === undefined ? undefined : { session: create(), reason };
+}
+
+/** Why only Pi's official extension API reaches this session; undefined with the real session object. */
+export function getSessionGap(): string | undefined {
+  return getState().standIn?.reason;
 }
 
 /**
@@ -194,21 +235,35 @@ export function isOmpHost(): boolean {
   return HOST.AgentRegistry !== undefined;
 }
 
-/** Whether the active session's original (exiting) shutdown handler was captured. */
+/**
+ * The active session's real exit: the mode's handler saved before it was replaced, else
+ * Pi's official `ctx.shutdown()`, which still exits where nothing was replaced.
+ */
+function hostExit(): (() => void) | undefined {
+  const session = getActiveSession();
+  const saved = getState().hostShutdown;
+  if (!session || isOmpHost()) return undefined;
+  if (saved?.session === session) return saved.run;
+  const runner = session.extensionRunner as unknown as { shutdownHandler?: { [NOTIFY_ONLY]?: true }; createContext?(): { shutdown?(): void } };
+  if (runner?.shutdownHandler?.[NOTIFY_ONLY]) return undefined;
+  const ctx = runner?.createContext?.();
+  return typeof ctx?.shutdown === "function" ? () => ctx.shutdown!() : undefined;
+}
+
+/** Whether /restart can make the active session's Pi exit. */
 export function canRequestHostShutdown(): boolean {
-  const state = getState();
-  return !!state.hostShutdown && state.hostShutdown.session === getActiveSession();
+  return hostExit() !== undefined;
 }
 
 /**
- * Run the mode's original shutdown for the active session: Pi 1.4.0 InteractiveMode
- * stops the TUI, disposes extensions, prints the resume command and exits. Only
- * /restart calls this, after its own confirmation. Returns false when unavailable.
+ * Take the real exit of the active session: InteractiveMode stops the TUI, disposes
+ * extensions, prints the resume command and exits. Only /restart calls this, after its
+ * own checks. Returns false when unavailable.
  */
 export function requestHostShutdown(): boolean {
-  if (!canRequestHostShutdown()) return false;
-  getState().hostShutdown!.run();
-  return true;
+  const exit = hostExit();
+  exit?.();
+  return exit !== undefined;
 }
 
 export function installAgentSessionCapture(): boolean {
@@ -238,20 +293,26 @@ export function installAgentSessionCapture(): boolean {
     // session, which is especially visible for lifecycle-driven integrations
     // such as Telegram reconnect/status handling after /new.
     state.activeSession = this;
+    state.standIn = undefined;
 
     const result = await originalBindExtensions.call(this, bindings);
 
     const runner = this.extensionRunner;
+    // Nothing to patch on this Pi; ensureSession() reports it and falls back.
+    if (!runner) return result;
 
     // ── Replace shutdown handler ───────────────────────────────────────
     // Original exits the TUI event loop — dangerous from a Telegram command.
     // Replace with a safe notification. The original is kept for /restart only.
     const original = (runner as unknown as { shutdownHandler?: unknown }).shutdownHandler;
+    if (typeof original !== "function") {
+      // This Pi keeps its exit elsewhere: there is nothing to replace (see hostExit).
+      if (state.hostShutdown?.session === this) state.hostShutdown = undefined;
+      return result;
+    }
     // A runner reused across rebinds already carries our replacement; never save that as the exit.
-    if (typeof original === "function" && !(original as { [NOTIFY_ONLY]?: true })[NOTIFY_ONLY]) {
+    if (!(original as { [NOTIFY_ONLY]?: true })[NOTIFY_ONLY]) {
       state.hostShutdown = { session: this, run: () => (original as () => void).call(runner) };
-    } else if (typeof original !== "function" && state.hostShutdown?.session === this) {
-      state.hostShutdown = undefined;
     }
     const notifyOnly = Object.assign(() => {
       const ui = runner.getUIContext();
@@ -260,7 +321,9 @@ export function installAgentSessionCapture(): boolean {
         "info",
       );
     }, { [NOTIFY_ONLY]: true as const });
-    (runner as unknown as { shutdownHandler: () => void }).shutdownHandler = notifyOnly;
+    // Runs inside Pi's own start, which must not fail over a handler that cannot be replaced.
+    try { (runner as unknown as { shutdownHandler: () => void }).shutdownHandler = notifyOnly; }
+    catch (err) { sessionCaptureLog.warn("shutdownHandler cannot be replaced; commands can exit Pi", { err }); }
 
     return result;
   };

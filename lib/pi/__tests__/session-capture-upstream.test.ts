@@ -73,4 +73,24 @@ describe("session capture on upstream pi", () => {
     expect(canRequestHostShutdown()).toBe(false);
     expect(requestHostShutdown()).toBe(false);
   });
+
+  it("uses Pi's official ctx.shutdown() when its handler is kept elsewhere, and never our own notice", async () => {
+    const shutdown = vi.fn();
+    const renamed = new FakeAgentSession();
+    Object.assign(renamed.extensionRunner, { shutdownHandler: undefined, createContext: () => ({ shutdown }) });
+    await renamed.bindExtensions({});
+    expect(renamed.extensionRunner.shutdownHandler).toBeUndefined(); // nothing to replace, so nothing was added
+    expect(canRequestHostShutdown()).toBe(true);
+    expect(requestHostShutdown()).toBe(true);
+    expect(shutdown).toHaveBeenCalledTimes(1);
+
+    // A runner that already carries the notify-only handler: ctx.shutdown() would only notify.
+    const other = new FakeAgentSession();
+    await other.bindExtensions({});
+    const replaced = other.extensionRunner.shutdownHandler;
+    const reused = new FakeAgentSession();
+    Object.assign(reused.extensionRunner, { shutdownHandler: replaced, createContext: () => ({ shutdown }) });
+    await reused.bindExtensions({});
+    expect(canRequestHostShutdown()).toBe(false);
+  });
 });

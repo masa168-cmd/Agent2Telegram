@@ -17,10 +17,10 @@ import type { TuiBridgeAdapter } from "./tui-bridge.ts";
 import { tuiBridge as defaultTuiBridge, hostOwnsPrompts } from "./tui-bridge.ts";
 import { escapeHtml } from "../core/html.ts";
 import { recordCommandUsage } from "../core/command-usage.ts";
-import { getTelegramMenuOverflow, COMMAND_MENU_BUTTON, TELEGRAM_BLOCKED_COMMANDS } from "./menu-commands.ts";
+import { getTelegramMenuOverflow, piBuiltinCommand, COMMAND_MENU_BUTTON, TELEGRAM_BLOCKED_COMMANDS } from "./menu-commands.ts";
 import { log } from "../core/logger.ts";
 import { commandErrorMessage, getRunnerMode, restoreRunnerUiContext, setRunnerUiContext, TELEGRAM_EXTENSION_MODE } from "./pi-compat.ts";
-import { isOmpHost } from "./session-capture.ts";
+import { getSessionGap as readSessionGap, isOmpHost } from "./session-capture.ts";
 import { getCurrentTelegramTurn, runWithTelegramTurn } from "../core/turn-context.ts";
 import { OriginTracker } from "./tui/origin.ts";
 import { FocusTracker } from "./tui/focus.ts";
@@ -667,6 +667,15 @@ const NATIVE_HANDLER_COMMANDS: Record<string, true> = {
   copy: true, hotkeys: true,
 };
 
+/** Commands that replace or read the session through its object; Pi's official extension API has no call for them. */
+const SESSION_OBJECT_COMMANDS: Record<string, true> = { new: true, reload: true, cd: true, copy: true };
+
+/** Pi built-ins that open a menu in the terminal: useless from Telegram when menus cannot be mirrored. */
+const PI_MENU_COMMANDS: Record<string, true> = {
+  model: true, thinking: true, settings: true, "scoped-models": true, resume: true,
+  tree: true, fork: true, trust: true, share: true, bug: true,
+};
+
 /** Plugin-owned bot-management commands: reachable even when the host bridge is down (v6 decision 48). */
 const PLUGIN_LOCAL_COMMANDS: Record<string, true> = {
   tg: true, stop: true, cwd: true, cd: true, status: true, pair: true, more: true, restart: true,
@@ -712,6 +721,8 @@ export function createTelegramController(deps: {
   tuiBridge?: TuiBridgeAdapter;
   /** Host-family probe; overridable for tests. Defaults to the live module check. */
   isOmpHost?: () => boolean;
+  /** Why only Pi's official extension API reaches the session; overridable for tests. */
+  getSessionGap?: () => string | undefined;
   isTelegramActive?: () => boolean;
   /** Fences async work after a session/config/runtime replacement. */
   isCurrent?: () => boolean;
@@ -730,7 +741,7 @@ export function createTelegramController(deps: {
   };
   const targetKey = (chatId: number, messageThreadId?: number) => `${chatId}:${messageThreadId ?? "main"}`;
   const bridge = deps.tuiBridge ?? defaultTuiBridge;
-  // §0.1: when the startup version gate refused the host, the outage notice
+  // §0.1: when the startup version gate refused the host (OMP), the outage notice
   // names the version problem instead of the generic "run interactively" hint.
   const bridgeOutageNotice = (): string => {
     const reason = bridge.getUnsupportedReason?.();
@@ -738,6 +749,16 @@ export function createTelegramController(deps: {
     return `The host bridge is unavailable (${bridge.getHost()}), so the plugin cannot work. Run pi/OMP interactively in a terminal.`;
   };
   const hostIsOmp = deps.isOmpHost ?? isOmpHost;
+  const sessionGap = deps.getSessionGap ?? readSessionGap;
+  /** Chat needs no terminal on Pi: the session takes it. OMP and a one-shot Pi (`-p`) keep the outage notice. */
+  const chatNeedsBridge = (): boolean => {
+    if (hostIsOmp() || bridge.getUnsupportedReason?.() !== undefined) return true;
+    const mode = getRunnerMode(deps.getSession()?.extensionRunner as any);
+    return mode === "print" || mode === "json";
+  };
+  /** The reply to a command this Pi cannot run from Telegram: what is missing and what still works. */
+  const gapNotice = (name: string, gap: string): string =>
+    `无法执行 /${escapeHtml(name)}：${escapeHtml(gap)}。请在终端里执行；聊天、/stop、/status 不受影响。`;
   const sleep = (ms: number) => new Promise<void>((resolve) => setTimeout(resolve, ms));
 
   const focusTracker = new FocusTracker();
@@ -1207,6 +1228,11 @@ export function createTelegramController(deps: {
     confirmed = false,
   ): Promise<boolean> => {
     if (!isCurrent() || deps.getSession() !== session) return true;
+    const refuseCommand = async (text: string): Promise<true> => {
+      await deps.transport.sendText(chatId, text, messageThreadId, sourceMessageId)
+        .catch(ctrlLog.swallow("warn", "sendText command refusal failed", { chatId, name }));
+      return true;
+    };
     // Quitting is terminal-only: never forward /quit or /exit to the host or the model.
     if (TELEGRAM_BLOCKED_COMMANDS.has(name.toLowerCase())) {
       await deps.transport.sendText(chatId, "Telegram 中不提供 /quit、/exit。重启请用 /restart；退出请在 SSH 中操作。", messageThreadId, sourceMessageId)
@@ -1234,10 +1260,11 @@ export function createTelegramController(deps: {
     // with the fixed outage notice instead of silently falling back; plugin-owned
     // bot management stays available.
     if (!bridge.isAvailable() && !PLUGIN_LOCAL_COMMANDS[name]) {
-      await deps.transport.sendText(chatId, bridgeOutageNotice(), messageThreadId, sourceMessageId)
-        .catch(ctrlLog.swallow("warn", "sendText bridge outage notice failed", { chatId }));
-      return true;
+      const gap = bridge.getGap?.("commands");
+      return refuseCommand(gap === undefined ? bridgeOutageNotice() : gapNotice(name, gap));
     }
+    const noSessionObject = SESSION_OBJECT_COMMANDS[name] ? sessionGap() : undefined;
+    if (noSessionObject !== undefined) return refuseCommand(gapNotice(name, noSessionObject));
 
     // The flat /tg-* commands were removed; /tg is the only management entry.
     // Telegram rewrites '-' to '_' in command names, so both prefixes are the
@@ -1353,22 +1380,29 @@ export function createTelegramController(deps: {
     // any dialog it raises.
     const candidates = new Set([name, name.replace(/_/g, "-"), name.replace(/-/g, "_")]);
     const catalog = await bridge.getCommands().catch(() => []);
-    const known = catalog.some((command) => candidates.has(command.name)
+    // A Pi whose command list cannot be read: its built-ins must not reach the model as text.
+    const builtin = catalog.length === 0 && bridge.getHost() === "pi" ? piBuiltinCommand(name) : undefined;
+    const known = builtin !== undefined || catalog.some((command) => candidates.has(command.name)
       || (command.aliases ?? []).some((alias) => candidates.has(alias)));
     if (!isCurrent() || deps.getSession() !== session) return true;
     if (known) {
-      const canonical = catalog.find(command => candidates.has(command.name)
-        || (command.aliases ?? []).some(alias => candidates.has(alias)))?.name;
+      const canonical = builtin ?? catalog.find(command => command.name === name)?.name
+        ?? catalog.find(command => candidates.has(command.name)
+          || (command.aliases ?? []).some(alias => candidates.has(alias)))?.name;
       if (canonical && canonical !== name && forumCommandPolicy(canonical)) {
         return dispatchNamedCommand(canonical, args, session, chatId, messageThreadId, sourceMessageId, confirmed);
       }
+      const gap = bridge.getGap?.("commands")
+        ?? (PI_MENU_COMMANDS[(canonical ?? name).replace(/_/g, "-")] ? bridge.getGap?.("dialogs") : undefined);
+      if (gap !== undefined) return refuseCommand(gapNotice(name, gap));
       // §4.5 rule 6: same as the /new gateway path above.
       if (settleOpenDialog(chatId, messageThreadId, sourceMessageId) === "blocked") {
         ctrlLog.debug("command route", { name, route: "blocked-by-dialog" });
         return true;
       }
       const handled = await commandGateway.run({
-        name,
+        // Telegram's menu turned "-" into "_"; the host knows the command only by its own name.
+        name: canonical ?? name,
         args,
         origin: { chatId, messageThreadId, sourceMessageId },
         transport: deps.transport,
@@ -1661,7 +1695,7 @@ export function createTelegramController(deps: {
         })();
         const handled = trimmed ? await tryHandleSlashCommand(text, chatId, messageThreadId, sourceMessageId) : false;
         if (!handled) {
-          if (!bridge.isAvailable()) {
+          if (!bridge.isAvailable() && chatNeedsBridge()) {
             await deps.transport.sendText(chatId, bridgeOutageNotice(), messageThreadId, sourceMessageId)
               .catch(ctrlLog.swallow("warn", "sendText bridge outage notice failed", { chatId }));
             return;

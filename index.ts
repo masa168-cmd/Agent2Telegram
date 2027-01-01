@@ -11,7 +11,8 @@ import { escapeHtml } from "./lib/core/html.ts";
 import { createHeartbeat } from "./lib/core/heartbeat.ts";
 import { mainOnlyEvents } from "./lib/pi/main-only-pi.ts";
 import { registerTelegramRenderer } from "./lib/pi/renderer.ts";
-import { getActiveSession, installAgentSessionCapture } from "./lib/pi/session-capture.ts";
+import { ensureSession, getActiveSession, getSessionGap, installAgentSessionCapture, isOmpHost } from "./lib/pi/session-capture.ts";
+import { officialSessions } from "./lib/pi/official-session.ts";
 import { createTelegramTransport, downloadTelegramFile, getTelegramBotUsername, getTelegramFile } from "./lib/core/telegram-api.ts";
 import { createTelegramUiRuntime } from "./lib/pi/telegram-ui.ts";
 import { formatTelegramStatusLine, clearTelegramStatus, TELEGRAM_STATUS_KEY } from "./lib/core/status.ts";
@@ -28,15 +29,16 @@ import { registerTgMenuCommand } from "./lib/pi/commands/tg-menu.ts";
 import { registerContextBudgetCommand } from "./lib/pi/commands/context-budget.ts";
 import { ContextBudgetRuntime } from "./lib/pi/context-budget/runtime.ts";
 import { syncTelegramCommands, scheduleTelegramCommandRefresh, cancelTelegramCommandRefreshes } from "./lib/pi/menu-commands.ts";
-import { installTuiBridge, tuiBridge, getTuiCommands } from "./lib/pi/tui-bridge.ts";
+import { describeTuiGaps, hostOwnsPrompts, installTuiBridge, tuiBridge, getTuiCommands } from "./lib/pi/tui-bridge.ts";
 import { SecretStore } from "./lib/pi/tui/secrets.ts";
+import { isCredentialTitle } from "./lib/pi/forum-policy.ts";
 import type { ResolvedTelegramConfig, TelegramConfig, TelegramTurn } from "./lib/core/types.ts";
 
 const indexLog = log.child("index");
 
 type TelegramPlusRuntimeState = {
   /** The live runtime's teardown, so a reload or a new session replaces it. */
-  dispose?: () => void;
+  dispose?: () => unknown;
 };
 
 const TELEGRAM_PLUS_RUNTIME_STATE = Symbol.for("pi-telegram-plus-ex.runtime-state");
@@ -77,6 +79,8 @@ export default function piTelegramPlusEx(rawPi: ExtensionAPI): void {
   // while allowing different topics in the same supergroup to stay isolated.
   const activeTurns = new Map<string, TelegramTurn>();
   let lastStatusError: string | undefined;
+  /** Set once the terminal had its chance to attach: earlier, a gap would only mean "not yet". */
+  let terminalChecked = false;
   // Collapses a retry storm into one outage notice + one recovery notice.
 
   const setConfig = (nextConfig: TelegramConfig) => {
@@ -131,6 +135,9 @@ export default function piTelegramPlusEx(rawPi: ExtensionAPI): void {
     resolvedConfig = await persistProjectRuntimeState(resolvedConfig, nextConfig, currentSessionCwd());
     config = resolvedConfig.config;
   };
+  /** A save nobody asked for: a read-only or locked store must not stop a session or a message. */
+  const keepCurrentConfig = (): Promise<void> => persistCurrentConfig(config)
+    .catch(indexLog.swallow("warn", "save Telegram runtime state failed; it stays in memory"));
 
   const switchResolvedConfig = (next: ResolvedTelegramConfig) => {
     const routingChanged = config.botToken !== next.config.botToken
@@ -210,7 +217,7 @@ export default function piTelegramPlusEx(rawPi: ExtensionAPI): void {
   const sessionDeps = { getSession: () => forum.hasRemoteOperation ? getOperationSession() : getActiveSession() };
   const contextBudget = new ContextBudgetRuntime(pi, {
     getSession: getActiveSession,
-    supported: () => tuiBridge.isAvailable() && tuiBridge.getHost() === "pi" && !tuiBridge.getUnsupportedReason(),
+    supported: () => !isOmpHost() && !tuiBridge.getUnsupportedReason(),
     captureOperation: () => {
       const remote = getCurrentTelegramTurn();
       const lease = remote ? getSendLease() : undefined;
@@ -374,13 +381,29 @@ export default function piTelegramPlusEx(rawPi: ExtensionAPI): void {
     setActiveChatId: async (chatId) => {
       if (config.activeChatId === chatId) return;
       config = { ...config, activeChatId: chatId };
-      await persistCurrentConfig(config);
+      await keepCurrentConfig();
       refreshStatus();
     },
     getBotUsername: () => config.botUsername,
     getConfig: () => config,
     tuiBridge,
     isTelegramActive: () => isTelegramEnabled() && canSend(),
+  });
+
+  const notifyTopic = (html: string): void => {
+    const target = forum.getTarget();
+    if (target) void transport.sendText(target.chatId, html, target.threadId)
+      .catch(indexLog.swallow("warn", "send topic notice failed"));
+  };
+  const officialSession = officialSessions(pi, {
+    isCurrent: () => !disposed,
+    onUnconfirmed: () => notifyTopic("⚠️ 消息已交给 Pi，但 10 秒内没有开始处理，Pi 也没有说明原因。请查看终端里的提示，再决定是否重发。"),
+  });
+  pi.on("ui_prompt_start", (event) => {
+    // Telegram answers dialogs through the session object or the mirrored terminal; here it has neither.
+    if (getSessionGap() === undefined || hostOwnsPrompts(tuiBridge)) return;
+    const title = event.title && !isCredentialTitle(event.title) ? `「${escapeHtml(event.title)}」` : "";
+    notifyTopic(`⌨️ 终端里有对话框${title}在等待回答。无法在 Telegram 里作答，请到终端处理。`);
   });
 
   runCommandFromMenu = async (name, args) => {
@@ -439,7 +462,16 @@ export default function piTelegramPlusEx(rawPi: ExtensionAPI): void {
       error: error ?? forum.lastError,
       botUsername: config.botUsername,
       unsupported: tuiBridge.getUnsupportedReason(),
+      limited: describeLimits(),
     };
+  }
+
+  /** What this Pi does not let the plugin do, for the status bar and the log. */
+  function describeLimits(): string | undefined {
+    if (!terminalChecked) return undefined;
+    const sessionGap = getSessionGap();
+    return [describeTuiGaps(tuiBridge), sessionGap && `/new、/reload、/cd 不可用：${sessionGap}`]
+      .filter(Boolean).join("；") || undefined;
   }
 
   function refreshStatus(error = lastStatusError): void {
@@ -484,12 +516,13 @@ export default function piTelegramPlusEx(rawPi: ExtensionAPI): void {
   }
 
   let disposed = false;
-  function disposeRuntime(): void {
-    if (disposed) return;
+  /** Resolves once the gateway has been told that this session is gone. */
+  function disposeRuntime(): Promise<void> {
+    if (disposed) return Promise.resolve();
     disposed = true;
     try { contextBudget.dispose(); }
     catch { sessionContext?.ui.notify("上下文预算退出回退未确认；请通过 SSH 检查实际窗口与阈值。", "error"); }
-    void forum.close();
+    const goodbye = forum.close();
     requestForumSync = () => undefined;
     cancelTelegramCommandRefreshes();
     heartbeat.dispose();
@@ -497,6 +530,7 @@ export default function piTelegramPlusEx(rawPi: ExtensionAPI): void {
     activeTurns.clear();
     ui.dispose();
     clearStatus();
+    return goodbye;
   }
 
   pi.on("session_start", async (_event, ctx) => {
@@ -505,6 +539,7 @@ export default function piTelegramPlusEx(rawPi: ExtensionAPI): void {
     // mainOnlyEvents), so it takes over the process runtime from any earlier one.
     if (runtimeState.dispose && runtimeState.dispose !== disposeRuntime) runtimeState.dispose();
     runtimeState.dispose = disposeRuntime;
+    ensureSession(() => officialSession(ctx));
     // A new session (/new, session switch) must not carry the previous
     // session's remembered secrets into this one.
     secretStore.clearAll();
@@ -532,14 +567,14 @@ export default function piTelegramPlusEx(rawPi: ExtensionAPI): void {
     const startupConfig = enableConfiguredTelegramOnStartup(config);
     if (startupConfig !== config) {
       config = startupConfig;
-      await persistCurrentConfig(config);
+      await keepCurrentConfig();
     }
     if (config.botToken && !config.botUsername) {
       try {
         const botUsername = await getTelegramBotUsername(config.botToken, config.apiBase);
         if (botUsername) {
           config = { ...config, botUsername };
-          await persistCurrentConfig(config);
+          await keepCurrentConfig();
         }
       } catch (err) { indexLog.debug("resolve botUsername on startup failed (non-critical)", { err }); }
     }
@@ -553,7 +588,10 @@ export default function piTelegramPlusEx(rawPi: ExtensionAPI): void {
     // Bridge may capture host TUI after initial sync; refresh menu with dynamic host commands.
     scheduleTelegramCommandRefresh(config.botToken, pi, config.apiBase, 300);
     scheduleTelegramCommandRefresh(config.botToken, pi, config.apiBase, 1000);
-    lastStatusError = tuiBridge.isAvailable() ? undefined : `TUI bridge unavailable: ${tuiBridge.getHost()}`;
+    terminalChecked = true;
+    const limits = describeLimits();
+    if (limits) indexLog.warn("plugin features are off on this Pi", { limits });
+    lastStatusError = tuiBridge.isAvailable() || !isOmpHost() ? undefined : `TUI bridge unavailable: ${tuiBridge.getHost()}`;
     heartbeat.startStatusHeartbeat(refreshStatus);
     refreshStatus();
   });
@@ -563,8 +601,10 @@ export default function piTelegramPlusEx(rawPi: ExtensionAPI): void {
     catch (error) { ctx.ui.notify(`上下文预算模型切换未确认：${error instanceof Error ? error.message : "请检查并重载。"}`, "error"); }
   });
 
-  pi.on("session_shutdown", () => {
-    disposeRuntime();
+  pi.on("session_shutdown", async () => {
+    const goodbye = disposeRuntime();
     if (runtimeState.dispose === disposeRuntime) runtimeState.dispose = undefined;
+    // Pi exits right after this: without a usable pid the goodbye is what frees the directory at once.
+    await goodbye;
   });
 }

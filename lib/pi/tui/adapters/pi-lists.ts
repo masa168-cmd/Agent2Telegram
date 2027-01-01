@@ -244,6 +244,13 @@ function sessionRows(list: HostRecord): { raw: HostRecord[]; labels: string[]; c
   return { raw, labels: raw.map(sessionLabel), cursor: readNumber(list.selectedIndex) };
 }
 
+/** The list's own answer: the field behind it was renamed in Pi 1.5.0. */
+function isCurrentSession(list: HostRecord, path: unknown): boolean {
+  const check = list.isCurrentSessionPath;
+  return typeof check === "function" && typeof path === "string"
+    && (check as (path: string) => unknown).call(list, path) === true;
+}
+
 export const piSessionAdapter: DialogAdapter = {
   id: "pi-session",
 
@@ -262,12 +269,11 @@ export const piSessionAdapter: DialogAdapter = {
       return { kind: "unsupported", what: "pi-session: component shape is gone" };
     }
     const { raw, labels, cursor } = sessionRows(list);
-    const currentPath = text(list.currentSessionCanonicalPath);
     const items: DialogItem[] = raw.map((session, index) => ({
       key: rowKey(index, labels[index]),
       label: labels[index],
       description: sessionTime(session),
-      current: currentPath !== "" && session.path === currentPath,
+      current: isCurrentSession(list, session.path),
       focused: index === cursor,
     }));
     const all = record.scope === "all";

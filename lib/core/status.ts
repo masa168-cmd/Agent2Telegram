@@ -22,11 +22,17 @@ export function formatTelegramStatusLine(
     botUsername?: string;
     /** Host version gate refusal (§0.1); wins over every other state. */
     unsupported?: string;
+    /** Features this host cannot serve and the interface they miss; shown after the state. */
+    limited?: string;
   },
 ): string {
   const label = theme.fg("accent", "telegram+");
   if (state.unsupported) {
     return `${label} ${theme.fg("error", state.unsupported)}`;
+  }
+  if (state.limited) {
+    const { limited, ...rest } = state;
+    return `${formatTelegramStatusLine(theme, rest)} ${theme.fg("warning", limited)}`;
   }
   if (state.error) {
     return `${label} ${theme.fg("error", "error")} ${theme.fg("muted", state.error)}`;

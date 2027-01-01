@@ -3,7 +3,7 @@ import { homedir, tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import type { TelegramConfig, TelegramUpdate } from "../../core/types.ts";
-import { botKey, BotGateway, SESSION_STALE_MS, type GatewayEvent } from "../bot-gateway.ts";
+import { botKey, BotGateway, SESSION_LOST_MS, SESSION_STALE_MS, type GatewayEvent } from "../bot-gateway.ts";
 
 const CHAT = -1001234567890;
 const USER = 4242;
@@ -769,5 +769,124 @@ describe("BotGateway rich mode (Pi)", () => {
     expect(await t.gateway.open({ connId: "a", cwd: "/work/alpha" })).toMatchObject({ ok: true, threadId: 604 });
     expect(await t.gateway.open({ connId: "b", cwd: "/work/beta" })).toMatchObject({ ok: true, threadId: 77 });
     expect(t.api.mock.calls.filter(c => c[0] === "createForumTopic")).toHaveLength(1);
+  });
+});
+
+describe("BotGateway sessions without a usable pid (Pi in a container)", () => {
+  /** One Pi session connected without a pid and waiting in a poll whose connection the test can break. */
+  async function connected(options: Parameters<typeof setup>[1] = { rich: true }) {
+    vi.useFakeTimers();
+    const t = setup(undefined, options);
+    const poll = (connId = "a") => {
+      const connection = new AbortController();
+      return { kill: () => connection.abort(), reply: t.gateway.poll(connId, 20_000, [], connection.signal) };
+    };
+    const open = (connId: string, claudeSessionId: string) => t.gateway.open({ connId, cwd: "/work/alpha", claudeSessionId });
+    expect(await open("a", "s1")).toMatchObject({ ok: true, threadId: 77 });
+    await t.gateway.poll("a", 0); // the "topic created" log
+    return { ...t, open, poll };
+  }
+
+  it("frees the directory at once when Pi says goodbye", async () => {
+    const t = await connected();
+    const { reply } = t.poll();
+    t.gateway.close("a");
+    expect(await reply).toEqual({ events: [] });
+    expect(await t.open("b", "s2")).toMatchObject({ ok: true });
+  });
+
+  it("gives the directory to a new session 10 s after the old one was killed", async () => {
+    const t = await connected();
+    t.poll().kill();
+    vi.advanceTimersByTime(SESSION_LOST_MS - 1);
+    expect(await t.open("b", "s2")).toMatchObject({ ok: false, reason: expect.stringContaining("已有另一个 Pi 会话") });
+    t.gateway.reap();
+    expect(t.gateway.sessionCount).toBe(1);
+    vi.advanceTimersByTime(1);
+    expect(await t.open("b", "s2")).toMatchObject({ ok: true, threadId: 77 });
+    expect(t.gateway.listSessions()).toEqual([{ cwd: "/work/alpha", threadId: 77, sessionId: "s2" }]);
+  });
+
+  it("drops a killed session by itself, so its topic says it is offline", async () => {
+    const t = await connected();
+    t.poll().kill();
+    vi.advanceTimersByTime(SESSION_LOST_MS);
+    t.gateway.reap();
+    expect(t.gateway.sessionCount).toBe(0);
+    expect(t.sent).toEqual([]);
+    await t.gateway.handleUpdate(topicMessage("anyone?"));
+    expect(t.sent.at(-1)?.text).toContain("现在没有在线的 Pi 会话");
+  });
+
+  it("takes the same session back at once, before the old connection is given up", async () => {
+    const t = await connected();
+    t.poll().kill();
+    expect(await t.open("b", "s1")).toMatchObject({ ok: true, threadId: 77 });
+    expect(t.gateway.sessionCount).toBe(1);
+  });
+
+  it("keeps messages for a connection that comes back, and delivers them once", async () => {
+    const t = await connected();
+    t.poll().kill();
+    await t.gateway.handleUpdate(topicMessage("while it was away"));
+    vi.advanceTimersByTime(3_000);
+    const { reply } = t.poll();
+    expect(await reply).toMatchObject({ events: [{ type: "update", update: { message: { text: "while it was away" } } }] });
+    vi.advanceTimersByTime(SESSION_LOST_MS);
+    t.gateway.reap();
+    expect(t.gateway.sessionCount).toBe(1);
+    expect(t.sent).toEqual([]);
+  });
+
+  it("says how many messages a lost session left unhandled", async () => {
+    const t = await connected();
+    t.poll().kill();
+    await t.gateway.handleUpdate(topicMessage("one"));
+    await t.gateway.handleUpdate(topicMessage("two"));
+    vi.advanceTimersByTime(SESSION_LOST_MS);
+    t.gateway.reap();
+    await vi.waitFor(() => expect(t.sent).toEqual([{ chatId: CHAT, threadId: 77, text: "Pi 会话已断开，有 2 条消息没有处理，请重新发送。" }]));
+  });
+
+  it("does not mistake the end of an earlier poll for a lost session", async () => {
+    const t = await connected();
+    const first = t.poll();
+    const second = t.poll();
+    expect(await first.reply).toEqual({ events: [] });
+    first.kill();
+    await t.gateway.handleUpdate(topicMessage("still here"));
+    expect(await second.reply).toMatchObject({ events: [{ type: "update" }] });
+    second.kill();
+    vi.advanceTimersByTime(SESSION_LOST_MS);
+    t.gateway.reap();
+    expect(t.gateway.sessionCount).toBe(1);
+  });
+
+  it("still drops a session that only stopped polling (a frozen container)", async () => {
+    const t = await connected();
+    const { reply } = t.poll();
+    await vi.advanceTimersByTimeAsync(20_000);
+    expect(await reply).toEqual({ events: [] });
+    vi.advanceTimersByTime(SESSION_STALE_MS + 1);
+    t.gateway.reap();
+    expect(t.gateway.sessionCount).toBe(0);
+  });
+
+  it.each([
+    ["a Pi with a pid", { rich: true }, 100],
+    ["Claude Code, pid or not", {}, undefined],
+  ] as const)("leaves %s to the existing checks when a poll connection breaks", async (_name, options, pid) => {
+    vi.useFakeTimers();
+    const t = setup(undefined, options);
+    await t.gateway.open({ connId: "a", cwd: "/work/alpha", claudeSessionId: "s1", ...(pid === undefined ? {} : { pid }) });
+    await t.gateway.poll("a", 0); // the "topic created" log
+    const connection = new AbortController();
+    const reply = t.gateway.poll("a", 20_000, [], connection.signal);
+    connection.abort();
+    vi.advanceTimersByTime(SESSION_LOST_MS);
+    t.gateway.reap();
+    expect(t.gateway.sessionCount).toBe(1);
+    await t.gateway.handleUpdate(topicMessage("hi"));
+    expect(await reply).toMatchObject({ events: [{}] });
   });
 });

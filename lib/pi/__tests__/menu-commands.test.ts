@@ -7,10 +7,12 @@ import {
   buildTelegramMenuCommands,
   buildTelegramMenuCommandsFull,
   getTelegramMenuOverflow,
+  piBuiltinCommand,
   scheduleTelegramCommandRefresh,
   syncTelegramCommands,
 } from "../menu-commands.ts";
 import type * as tuiBridgeModule from "../tui-bridge.ts";
+import { BUILTIN_SLASH_COMMANDS } from "../../../node_modules/@earendil-works/pi-coding-agent/dist/core/slash-commands.js";
 
 // v6: the host bridge is the only path for host commands - run these with the bridge up.
 vi.mock("../tui-bridge.ts", async (importOriginal) => {
@@ -23,6 +25,15 @@ const hostCommand = (name: string, description: string): SlashCommandInfo => ({
   description,
   source: "extension",
   sourceInfo: { path: `/test/${name}.ts`, source: "test", scope: "user", origin: "top-level" },
+});
+
+describe("piBuiltinCommand", () => {
+  it("knows every command of the real Pi, also as Telegram spells it, and none of the plugin's own", () => {
+    const names = BUILTIN_SLASH_COMMANDS.map((command) => command.name).filter((name) => name !== "quit");
+    expect(names.length).toBeGreaterThan(20);
+    for (const name of names) expect(piBuiltinCommand(name.replace(/-/g, "_"))).toBe(name);
+    for (const name of ["tg", "status", "stop", "cwd", "cd", "restart", "my-template"]) expect(piBuiltinCommand(name)).toBeUndefined();
+  });
 });
 
 describe("Telegram command menu", () => {
@@ -174,7 +185,7 @@ describe("dynamic TUI catalog in BotMenu", () => {
     expect(describe("model")).toBe("查看或切换当前模型");
     expect(describe("compact")).toBe("手动压缩会话上下文");
     expect(commands.some((c) => c.command === "scoped_models")).toBe(false); // terminal-bound, hidden
-    expect(describe("restart")).toBe("重启 Pi 并恢复当前会话（需 tmux）");
+    expect(describe("restart")).toBe("重启 Pi 并恢复当前会话（需 tmux 或启动脚本接管）");
     expect(describe("tg")).toBe("打开 Telegram 管理菜单");
     expect(describe("my_ext")).toBe("Third-party wording");
     // Quitting is terminal-only; Telegram never lists it even when the host does.

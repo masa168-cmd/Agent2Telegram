@@ -1,14 +1,15 @@
 import { stripAnsi } from "../core/ansi.ts";
 import { log } from "../core/logger.ts";
+import { isOmpHost, missingPiInterface } from "./session-capture.ts";
 import { probeCapture } from "./tui/probe.ts";
 import { SUPPORTED_OMP_VERSIONS } from "./tui/adapters/utils.ts";
 
 const bridgeLog = log.child("tui-bridge");
 
-/** The only host versions this plugin supports (§0.1): anything else refuses to start. */
-export const SUPPORTED_PI_VERSIONS: readonly string[] = ["1.4.0", "1.5.0"];
-
 export type TuiHost = "pi" | "omp" | "unknown";
+
+/** What the plugin does through Pi's terminal: type a command for the user, or mirror a menu. */
+export type TuiFeature = "commands" | "dialogs";
 
 export type TuiCommand = {
   name: string;
@@ -36,8 +37,10 @@ export type TuiBridgeAdapter = {
   ready(): Promise<void>;
   isAvailable(): boolean;
   getHost(): TuiHost;
-  /** Why the host version gate refused the bridge (§0.1); undefined when the host version is supported. */
+  /** Why the OMP version gate refused the bridge (§0.1); always undefined on Pi, which has no version list. */
   getUnsupportedReason?(): string | undefined;
+  /** Why this Pi cannot serve a terminal feature (the missing interface); undefined when it can. */
+  getGap?(feature: TuiFeature): string | undefined;
   getCommands(): Promise<TuiCommand[]>;
   submit(text: string): boolean;
   submitResult?(text: string): { ok: boolean; result?: unknown };
@@ -66,8 +69,10 @@ type BridgeState = TuiHostState & {
   suppressLocalSubmit: boolean;
   localSubscribers: Set<(text: string) => void>;
   captureSubscribers: Set<(state: TuiHostState) => void>;
-  /** Set when the host version is unsupported: the bridge installs no patches and stays unavailable (§0.1). */
+  /** Set when the OMP version is unsupported: the bridge installs no patches and stays unavailable (§0.1). */
   unsupportedReason?: string;
+  /** The Pi interface whose absence keeps the terminal from being captured. */
+  missingInterface?: string;
 };
 
 // A host can load this package twice in one process (OMP resolves it under two
@@ -155,27 +160,27 @@ async function loadOmpCommands(): Promise<TuiCommand[]> {
 }
 
 /**
- * Startup version gate (§0.1): one supported host version, no fallbacks. Under
- * OMP the pi specifier is redirected to OMP modules, so a readable OMP version
- * decides the host; otherwise the pi version must match exactly.
+ * OMP startup version gate (§0.1): one supported version, no fallbacks; an OMP
+ * whose version cannot be read is refused too. Pi has no version list: each
+ * feature checks the interfaces it uses (see getGap).
  */
-function unsupportedVersionReason(ompVersion: string | undefined, piVersion: string | undefined): string | undefined {
-  if (ompVersion !== undefined) {
-    return SUPPORTED_OMP_VERSIONS.test(ompVersion)
-      ? undefined
-      : `Unsupported OMP version ${ompVersion}; requires 18.12.x`;
-  }
-  return piVersion !== undefined && SUPPORTED_PI_VERSIONS.includes(piVersion)
+function unsupportedVersionReason(onOmp: boolean, ompVersion: string | undefined): string | undefined {
+  if (!onOmp) return undefined;
+  return ompVersion !== undefined && SUPPORTED_OMP_VERSIONS.test(ompVersion)
     ? undefined
-    : `Unsupported pi version ${piVersion ?? "unknown"}; requires ${SUPPORTED_PI_VERSIONS.join(" or ")}`;
+    : `Unsupported OMP version ${ompVersion ?? "unknown"}; requires 18.12.x`;
 }
+
+/** Pi's `InteractiveMode` methods that hand over the running mode; any one of them is enough. */
+const PI_CAPTURE_METHODS = ["setupEditorSubmitHandler", "init", "run"];
 
 function patchMethod(prototype: HostObject, name: string, host: TuiHost): boolean {
   const original = asCallable(prototype[name]);
   if (!original || original.__ptpBridgePatched) return false;
   const wrapped: HostCallable = function patched(this: unknown, ...args: unknown[]) {
     const result = original.apply(this, args);
-    captureMode(this, host);
+    // Runs inside the host's own start-up: a mode shaped differently must not stop it.
+    try { captureMode(this, host); } catch (err) { bridgeLog.warn("terminal capture failed", { err }); }
     return result;
   };
   wrapped.__ptpBridgePatched = true;
@@ -199,6 +204,7 @@ function captureMode(mode: unknown, host: TuiHost): void {
     }
     editor ??= asHostObject(modeObject.editor ?? ui.editor ?? ui.input);
   }
+  state.missingInterface = ui ? (editor ? undefined : "InteractiveMode.editor") : "InteractiveMode.ui";
   if (!editor && !ui) return;
 
   state.mode = modeObject;
@@ -289,16 +295,12 @@ export function installTuiBridge(): Promise<void> {
       loadOmpVersion(),
     ]);
     state.hostCommands = ompCommands;
-    // The pi version comes off the module loadPiMode already imported; a second
-    // concurrent import of the same specifier is what the mock host resolves
-    // inconsistently in tests, and buys nothing in production.
-    const piVersion = versionFromModule(pi);
-    const reason = unsupportedVersionReason(ompVersion, piVersion);
-    if (reason !== undefined) {
+    const onOmp = ompVersion !== undefined || omp !== undefined || isOmpHost();
+    state.unsupportedReason = unsupportedVersionReason(onOmp, ompVersion);
+    if (state.unsupportedReason !== undefined) {
       // No patches at all: without a patched host entry point the bridge can
       // never capture a mode, so isAvailable() stays false by construction.
-      state.unsupportedReason = reason;
-      bridgeLog.error(reason);
+      bridgeLog.error(state.unsupportedReason);
       return;
     }
     const ompProto = asHostConstructor(omp?.InteractiveMode);
@@ -307,10 +309,11 @@ export function installTuiBridge(): Promise<void> {
       patchMethod(ompProto, "render", "omp");
     }
     const piProto = asHostConstructor(pi?.InteractiveMode);
-    if (piProto) {
-      patchMethod(piProto, "setupEditorSubmitHandler", "pi");
-      patchMethod(piProto, "init", "pi");
-      patchMethod(piProto, "run", "pi");
+    if (piProto) for (const method of PI_CAPTURE_METHODS) patchMethod(piProto, method, "pi");
+    if (!state.mode) {
+      state.missingInterface = !piProto ? "InteractiveMode"
+        : PI_CAPTURE_METHODS.some((method) => asCallable(piProto[method])) ? undefined
+        : `InteractiveMode.${PI_CAPTURE_METHODS.join("/")}`;
     }
     if (!ompProto && !piProto) bridgeLog.debug("TUI bridge unavailable: no InteractiveMode export");
   })();
@@ -344,8 +347,13 @@ function ensureWrappedEditor(): void {
     return original.apply(this, args);
   };
   wrapped.__ptpBridgeSubmit = true;
-  editorWrappers.set(editor, { original, wrapped });
-  editor.onSubmit = wrapped;
+  try {
+    editor.onSubmit = wrapped;
+    editorWrappers.set(editor, { original, wrapped });
+  } catch (err) {
+    // A read-only handler can still be called; only notices about local commands are lost.
+    bridgeLog.debug("cannot observe local submits", { err });
+  }
 }
 
 function focusedComponent(): HostObject | undefined {
@@ -624,6 +632,34 @@ function submitToHost(text: string): boolean {
   return submitToHostResult(text).ok;
 }
 
+/**
+ * Why a terminal feature cannot work on this Pi. Checked live against the objects
+ * the feature uses, never against the version. OMP is covered by its version gate.
+ */
+function featureGap(feature: TuiFeature): string | undefined {
+  if (state.host === "omp" || isOmpHost()) return undefined;
+  const { mode, editor, ui } = state;
+  if (!mode || !editor || !ui) {
+    return state.missingInterface
+      ? missingPiInterface(state.missingInterface)
+      : "没有接上 Pi 的终端界面（须以交互界面运行，并在启动时加载插件）";
+  }
+  if (feature === "commands") return asCallable(editor.onSubmit) ? undefined : missingPiInterface("editor.onSubmit");
+  // A dialog can be mirrored while focus is either reported or readable (tui/focus.ts).
+  const seesFocus = ["setFocus", "setFocusInternal", "getFocused", "getFocus"].some((name) => asCallable(ui[name]))
+    || "focusedComponent" in ui || "focused" in ui;
+  return seesFocus ? undefined : missingPiInterface("TUI.setFocus");
+}
+
+/** What the terminal side of this Pi cannot do, as one line for the status bar and the log. */
+export function describeTuiGaps(bridge: TuiBridgeAdapter): string | undefined {
+  const commands = bridge.getGap?.("commands");
+  const dialogs = bridge.getGap?.("dialogs");
+  if (commands !== undefined && commands === dialogs) return `终端命令和菜单不可用：${commands}`;
+  if (commands !== undefined) return `终端命令不可用：${commands}`;
+  return dialogs === undefined ? undefined : `终端菜单不可用：${dialogs}`;
+}
+
 export const tuiBridge: TuiBridgeAdapter & { getUnsupportedReason(): string | undefined } = {
   async ready(): Promise<void> {
     await installTuiBridge();
@@ -636,6 +672,7 @@ export const tuiBridge: TuiBridgeAdapter & { getUnsupportedReason(): string | un
   isAvailable: () => state.mode !== undefined && state.editor !== undefined && state.ui !== undefined,
   getHost: () => state.host,
   getUnsupportedReason: () => state.unsupportedReason,
+  getGap: featureGap,
   getCommands: () => getTuiCommands(),
   submit: (text: string) => submitToHost(text),
   submitResult: (text: string) => submitToHostResult(text),
@@ -668,5 +705,5 @@ export const tuiBridge: TuiBridgeAdapter & { getUnsupportedReason(): string | un
  * its own legend advertises (§4.6.5).
  */
 export function hostOwnsPrompts(bridge: TuiBridgeAdapter): boolean {
-  return bridge.isAvailable();
+  return bridge.isAvailable() && bridge.getGap?.("dialogs") === undefined;
 }

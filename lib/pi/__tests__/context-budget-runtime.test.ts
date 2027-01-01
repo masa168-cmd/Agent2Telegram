@@ -5,6 +5,7 @@ import { ModelRegistry, SettingsManager, shouldCompact } from "@earendil-works/p
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { ContextBudgetRuntime } from "../context-budget/runtime.ts";
 import { saveBudget } from "../context-budget/config.ts";
+import { ensureSession, getSessionGap } from "../session-capture.ts";
 
 const roots: string[] = [];
 afterEach(() => { for (const r of roots.splice(0)) rmSync(r, { recursive: true, force: true }); });
@@ -139,10 +140,31 @@ describe("budget runtime uses real SDK in-memory settings with synthetic provide
     const f = fixture(); (f.state as any)[field] = false;
     expect(() => f.runtime.capture(f.ctx)).toThrow(); expect(f.pi.registerProvider).not.toHaveBeenCalled();
   });
-  it("refuses missing capture and public settings capability", () => {
+  it("refuses missing capture", () => {
     const f = fixture(); const runtime = new ContextBudgetRuntime(f.pi, { getSession: () => undefined, supported: () => true, captureOperation: () => () => true });
     expect(() => runtime.capture(f.ctx)).toThrow("桥接");
-    f.session.settingsManager = {}; expect(() => f.runtime.capture(f.ctx)).toThrow("桥接");
+  });
+  it("refuses with the reason there is no session object, not with what its stand-in lacks", () => {
+    const f = fixture(); ensureSession(() => ({}) as never);
+    try {
+      expect(getSessionGap()).toBeDefined();
+      expect(() => f.runtime.capture(f.ctx)).toThrow(`${getSessionGap()}；预算未应用`);
+    } finally { delete (globalThis as Record<symbol, unknown>)[Symbol.for("pi-telegram-plus.session-capture-state")]; }
+  });
+  it.each([
+    ["AgentSession.settingsManager", (f: any) => { f.session.settingsManager = undefined; }],
+    ["SettingsManager.getCompactionSettings", (f: any) => { f.session.settingsManager = { getCompactionReserveTokens: () => 1 }; }],
+    ["SettingsManager.getCompactionReserveTokens", (f: any) => { f.session.settingsManager = { getCompactionSettings: () => ({}) }; }],
+    ...["find", "getAvailable", "getProvider", "getRegisteredNativeProvider", "getRegisteredProviderConfig"]
+      .map(name => [`ModelRegistry.${name}`, (f: any) => { delete f.registry[name]; }] as const),
+    ...["registerProvider", "unregisterProvider"]
+      .map(name => [`ExtensionAPI.${name}`, (f: any) => { delete f.pi[name]; }] as const),
+  ] as Array<readonly [string, (f: any) => void]>)("refuses as a whole and names it when this Pi lacks %s", (name, remove) => {
+    const f = fixture(); saveBudget(f.cwd, null, { version: 1, models: { "fake/m": rule } }, () => () => {});
+    const { registerProvider } = f.pi; remove(f);
+    expect(() => f.runtime.start(f.ctx)).toThrow(`缺少接口 ${name}；预算未应用`);
+    expect(registerProvider).not.toHaveBeenCalled(); expect(f.m.contextWindow).toBe(272000);
+    expect(f.settings.getCompactionReserveTokens(f.m)).toBe(16384);
   });
   it.each(["session", "cwd", "id", "remote", "epoch", "busy", "compacting", "pending"])("rejects %s changes during a menu", change => {
     const f = fixture(); const lease = f.lease();

@@ -8,7 +8,8 @@ export type GatewayOpen = {
   cwd: string;
   /** Pi's session id: shown in the gateway's online list. */
   claudeSessionId?: string;
-  pid: number;
+  /** Left out when it means nothing to the gateway (A2T_PID_UNAVAILABLE). */
+  pid?: number;
   pane?: string;
   /** The topic this session recorded before the gateway (seeds an empty directory). */
   legacyThreadId?: number;

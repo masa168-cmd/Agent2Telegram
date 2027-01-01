@@ -1,5 +1,5 @@
 import { realpathSync } from "node:fs";
-import { mkdtemp, mkdir, readdir, readFile, rm } from "node:fs/promises";
+import { chmod, mkdtemp, mkdir, readdir, readFile, rm } from "node:fs/promises";
 import { join } from "node:path";
 import { tmpdir } from "node:os";
 import { afterEach, describe, expect, it, vi } from "vitest";
@@ -11,27 +11,33 @@ import extension from "../../../index.ts";
 
 // The agent2telegram gateway, faked: the test says when it connects and which updates it hands over.
 type FakeGateway = { deps: GatewayClientDeps; open?: GatewayOpen; stopped: boolean; buttons: number[] };
-const mock = vi.hoisted(() => ({ session: undefined as any, gateway: undefined as FakeGateway | undefined }));
-vi.mock("../session-capture.ts", () => ({ getActiveSession: () => mock.session,
+const mock = vi.hoisted(() => ({ session: undefined as any, gateway: undefined as FakeGateway | undefined,
+  goodbye: undefined as Promise<void> | undefined,
+  /** Set: this Pi hands over no session object and no terminal, for this reason. */ gap: undefined as string | undefined }));
+vi.mock("../session-capture.ts", async importOriginal => ({ ...await importOriginal<typeof import("../session-capture.ts")>(),
+  getActiveSession: () => mock.session, getSessionGap: () => mock.gap,
+  ensureSession: (create: () => unknown) => { if (mock.gap) mock.session = create(); },
   installAgentSessionCapture: async () => {}, isOmpHost: () => false }));
 vi.mock("../status-footer.ts", () => ({ installTelegramStatusAlignment: () => {} }));
 vi.mock("../tui-bridge.ts", async importOriginal => ({ ...await importOriginal<typeof import("../tui-bridge.ts")>(),
   installTuiBridge: async () => {}, getTuiCommands: () => [], tuiBridge: {
-    ready: async () => {}, isAvailable: () => true, getHost: () => "pi", getUnsupportedReason: () => undefined, getCommands: async () => [],
+    ready: async () => {}, isAvailable: () => mock.gap === undefined, getGap: () => mock.gap,
+    getHost: () => "pi", getUnsupportedReason: () => undefined, getCommands: async () => [],
     submit: () => false, key: () => false, write: () => false, snapshot: () => undefined,
     isEditorFocused: () => true, isInteractiveFocus: () => false, onLocalSubmit: () => () => {} } }));
 vi.mock("../gateway-client.ts", async importOriginal => ({ ...await importOriginal<typeof import("../gateway-client.ts")>(),
   GatewayClient: class {
     constructor(deps: GatewayClientDeps) { mock.gateway = { deps, stopped: false, buttons: [] }; }
     start(open: GatewayOpen) { mock.gateway!.open = open; }
-    stop() { mock.gateway!.stopped = true; return Promise.resolve(); }
+    stop() { mock.gateway!.stopped = true; return mock.goodbye ?? Promise.resolve(); }
     rememberButton(id: number) { mock.gateway!.buttons.push(id); }
     listSessions() { return Promise.resolve([]); }
   } }));
 
 let sequence = 0; let cleanup: (() => Promise<void>) | undefined;
-afterEach(async () => { await cleanup?.(); cleanup = undefined; vi.restoreAllMocks(); vi.unstubAllGlobals(); mock.session = undefined; mock.gateway = undefined; });
-async function setup(options: { unpaired?: boolean } = {}) {
+afterEach(async () => { await cleanup?.(); cleanup = undefined; vi.restoreAllMocks(); vi.unstubAllGlobals(); mock.session = undefined; mock.gateway = undefined; mock.gap = undefined; mock.goodbye = undefined; });
+async function setup(options: { unpaired?: boolean; gap?: string; readOnly?: boolean } = {}) {
+  mock.gap = options.gap;
   const root = await mkdtemp(join(tmpdir(), "forum-entry-")); const cwd = join(root, "work");
   await mkdir(cwd); const oldAgentDir = process.env.PI_CODING_AGENT_DIR; const oldCache = process.env.AGENT2TELEGRAM_DIR;
   process.env.PI_CODING_AGENT_DIR = join(root, "agent");
@@ -41,6 +47,8 @@ async function setup(options: { unpaired?: boolean } = {}) {
     forumChatId: -100123, botUsername: "offline_bot", apiBase: "http://127.0.0.1:1" };
   await writeBotRegistry({ version: 3, bots: [bot], defaultBotId: botId });
   await writeProjectBinding(cwd, { botId, enabled: true, activeChatId: 99, retryCount: 0 });
+  // Neither the lock nor a save can be made there: what a read-only mount does to both.
+  if (options.readOnly) { for (const dir of ["projects", "."]) await chmod(join(root, "agent", dir), 0o500); }
   const sessionManager = SessionManager.create(cwd, join(root, "sessions"));
   const handlers = new Map<string, Array<(event: any, ctx: any) => unknown>>();
   const commands = new Map(); const tools = new Map(); const calls: Array<{ method: string; body: any }> = [];
@@ -76,7 +84,7 @@ async function setup(options: { unpaired?: boolean } = {}) {
     find: () => (registeredProvider ?? budgetProvider).getModels()[0] };
   const settingsManager = SettingsManager.inMemory();
   const ctx: any = { cwd, sessionManager, ui: hostUi, hasUI: true, modelRegistry,
-    isProjectTrusted: () => true, isIdle: () => !session.isStreaming, hasPendingMessages: () => false,
+    isProjectTrusted: () => true, isIdle: () => !session.isStreaming, hasPendingMessages: () => false, abort: vi.fn(),
     getContextUsage: () => ({ tokens: 1000 }), get model() { return modelRegistry.find(); } };
   const emit = async (name: string, event: any) => {
     for (const handler of [...handlers.get(name) ?? []]) await handler(event, ctx);
@@ -99,11 +107,15 @@ async function setup(options: { unpaired?: boolean } = {}) {
     registerCommand: (name: string, value: any) => commands.set(name, value), registerTool: (tool: any) => tools.set(tool.name, tool),
     registerProvider: (provider: any) => { registeredProvider = provider; }, unregisterProvider: () => { registeredProvider = undefined; },
     getCommands: () => [...commands].map(([name, value]) => ({ name, description: value.description })),
-    getSessionName: () => sessionManager.getSessionName() };
+    getSessionName: () => sessionManager.getSessionName(),
+    sendUserMessage: vi.fn((text: string) => { void (async () => {
+      await emit("agent_start", {}); await session.prompt(text); await emit("agent_settled", {});
+    })(); }) };
   cleanup = async () => {
     releaseFile?.();
     if (!stopped) { stopped = true; await emit("session_shutdown", { type: "session_shutdown" }); }
     await new Promise(resolve => setTimeout(resolve, 30));
+    if (options.readOnly) { for (const dir of [".", "projects"]) await chmod(join(root, "agent", dir), 0o700); }
     if (oldAgentDir === undefined) delete process.env.PI_CODING_AGENT_DIR; else process.env.PI_CODING_AGENT_DIR = oldAgentDir;
     if (oldCache === undefined) delete process.env.AGENT2TELEGRAM_DIR; else process.env.AGENT2TELEGRAM_DIR = oldCache;
     await rm(root, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
@@ -117,7 +129,7 @@ async function setup(options: { unpaired?: boolean } = {}) {
   };
   if (!options.unpaired) await connect();
   return { root, cwd, uploads, token, bot, sessionManager, settingsManager, session, commands, hostUi, calls, prompts, emit, fetchMock,
-    connect,
+    connect, pi, ctx, texts: () => calls.filter(c => c.method === "sendMessage").map(c => String(c.body.text)),
     // What the gateway hands this session (it already filtered the topic and the user).
     // Like the real client: hand over without waiting for the handling to finish.
     dispatch: async (update: any) => { void mock.gateway!.deps.onUpdate(update).catch(() => undefined); await new Promise(r => setTimeout(r, 10)); },
@@ -213,6 +225,19 @@ describe("real extension entry wired to fake Pi and Telegram (offline)", () => {
     expect(f.prompts).toEqual([]); expect((await readdir(f.cwd)).filter(name => name.endsWith(".txt"))).toEqual([]);
     expect(await readdir(f.uploads).catch(() => [])).toEqual([]);
   });
+  it("starts, receives and answers when nothing of its configuration can be saved", async () => {
+    const f = await setup({ readOnly: true });
+    await f.dispatch(incoming(1, "read-only hello"));
+    await vi.waitFor(() => expect(f.texts().some(text => text.includes("final:read-only hello"))).toBe(true));
+    expect(f.prompts).toEqual(["read-only hello"]);
+    expect(f.texts().some(text => text.includes("发生错误"))).toBe(false);
+  });
+  it("leaves dialogs to the mirrored terminal when it is available", async () => {
+    const f = await setup();
+    await f.emit("ui_prompt_start", { type: "ui_prompt_start", kind: "select", title: "选择分支" });
+    await new Promise(resolve => setTimeout(resolve, 50));
+    expect(f.texts().some(text => text.includes("终端里有对话框"))).toBe(false);
+  });
   it("sends local output to its topic while connected, and stops when the gateway drops it", async () => {
     const f = await setup();
     await f.emit("message_end", { message: { role: "assistant", content: [{ type: "text", text: "local output" }] } });
@@ -234,9 +259,53 @@ describe("real extension entry wired to fake Pi and Telegram (offline)", () => {
     f.gateway().deps.onState({ kind: "connected", threadId: 11 });
     await vi.waitFor(() => expect(notices()).toBe(2), { timeout: 4000 });
   });
-  it("says goodbye to the gateway when the session shuts down", async () => {
+  it("says goodbye to the gateway when the session shuts down, and lets Pi exit only once that is sent", async () => {
     const f = await setup();
-    await f.shutdown();
+    let delivered!: () => void;
+    mock.goodbye = new Promise<void>(resolve => { delivered = resolve; });
+    let exited = false;
+    const exit = f.shutdown().then(() => { exited = true; });
+    await new Promise(resolve => setTimeout(resolve, 20));
     expect(f.gateway().stopped).toBe(true);
+    expect(exited).toBe(false);
+    delivered();
+    await exit;
+  });
+});
+
+describe("on a Pi that hands over neither a session object nor its terminal (offline)", () => {
+  const gap = "此 Pi（99.0.0）缺少接口 AgentSession";
+
+  it("submits chat through the official API once, answers in the topic, and still refuses another user", async () => {
+    const f = await setup({ gap });
+    await f.dispatch(incoming(1, "hello official"));
+    await vi.waitFor(() => expect(f.texts().some(text => text.includes("final:hello official"))).toBe(true));
+    await f.dispatch(incoming(2, "wrong user", 11, 8));
+    await new Promise(resolve => setTimeout(resolve, 50));
+    expect(f.pi.sendUserMessage.mock.calls).toEqual([["hello official", { deliverAs: "steer", expandPromptTemplates: true }]]);
+    expect(f.calls.filter(c => c.method === "sendMessage").every(c => c.body.message_thread_id === 11)).toBe(true);
+  });
+
+  it("serves /status and /stop, refuses /new and /model with the missing interface, and shows it in the status bar", async () => {
+    const f = await setup({ gap });
+    await f.dispatch(incoming(1, "/status"));
+    await vi.waitFor(() => expect(f.texts().some(text => text.includes("TUI Status") && text.includes(f.cwd))).toBe(true));
+    await f.dispatch(incoming(2, "/stop"));
+    await vi.waitFor(() => expect(f.ctx.abort).toHaveBeenCalledTimes(1));
+    for (const [id, name] of [[3, "new"], [4, "model"]] as const) {
+      await f.dispatch(incoming(id, `/${name}`));
+      await vi.waitFor(() => expect(f.texts().some(text => text.includes(`无法执行 /${name}：${gap}`))).toBe(true));
+    }
+    expect(f.pi.sendUserMessage).not.toHaveBeenCalled();
+    expect(f.hostUi.setStatus.mock.calls.at(-1)![1]).toContain(`终端命令和菜单不可用：${gap}；/new、/reload、/cd 不可用：${gap}`);
+  });
+
+  it("tells the topic that a dialog is waiting in the terminal, never the name of a credential one", async () => {
+    const f = await setup({ gap });
+    await f.emit("ui_prompt_start", { type: "ui_prompt_start", kind: "select", title: "选择 <分支>" });
+    await vi.waitFor(() => expect(f.texts().some(text => text.includes("终端里有对话框「选择 &lt;分支&gt;」在等待回答"))).toBe(true));
+    await f.emit("ui_prompt_start", { type: "ui_prompt_start", kind: "input", title: "Enter API key for acme" });
+    await vi.waitFor(() => expect(f.texts().some(text => text.includes("终端里有对话框在等待回答"))).toBe(true));
+    expect(f.texts().some(text => text.includes("acme"))).toBe(false);
   });
 });

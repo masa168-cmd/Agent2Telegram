@@ -28,7 +28,7 @@ const TELEGRAM_MENU_COMMANDS: Array<{ command: string; description: string }> = 
   { command: "reload", description: "Reload pi resources" },
   { command: "hotkeys", description: "Show keyboard shortcuts" },
   { command: "changelog", description: "Show changelog" },
-  { command: "restart", description: "Restart pi with this session (tmux only)" },
+  { command: "restart", description: "Restart pi with this session (tmux or a launcher)" },
 
   // Additional pi-telegram-plus commands.
   { command: "cwd", description: "Show current working directory" },
@@ -57,6 +57,13 @@ const CORE_COMMAND_PRIORITY = [
 const TELEGRAM_SERVED_COMMANDS = new Set([
   "tg", "cwd", "cd", "status", "stop", "restart",
 ]);
+
+/** Pi's own command that `name` means, from the list above; for a Pi whose command list cannot be read. */
+export function piBuiltinCommand(name: string): string | undefined {
+  const command = name.replace(/_/g, "-");
+  const listed = ["thinking", "bug"].includes(command) || TELEGRAM_MENU_COMMANDS.some((entry) => entry.command === command);
+  return listed && !TELEGRAM_SERVED_COMMANDS.has(command) ? command : undefined;
+}
 
 /** Never offered from Telegram: quitting is a terminal action; use /restart instead. */
 export const TELEGRAM_BLOCKED_COMMANDS = new Set(["quit", "exit"]);
@@ -93,7 +100,7 @@ const ZH_DESCRIPTIONS: Record<string, string> = {
   reload: "重新加载扩展、技能、提示词和主题",
   hotkeys: "查看快捷键",
   changelog: "查看更新日志",
-  restart: "重启 Pi 并恢复当前会话（需 tmux）",
+  restart: "重启 Pi 并恢复当前会话（需 tmux 或启动脚本接管）",
   cwd: "查看当前工作目录",
   cd: "切换 Pi 工作目录",
   stop: "停止当前任务",

@@ -76,6 +76,24 @@ describe("renderFooterWithTelegramStatusRight", () => {
     expect(footer.footerData).toBe(footerData);
   });
 
+  it("passes anything else this Pi's footer reads through, and never edits its lines", () => {
+    class NewerFooterData {
+      #account = "work";
+      getExtensionStatuses() { return new Map([[TELEGRAM_STATUS_KEY, "telegram+ connected"]]); }
+      getAccount() { return this.#account; }
+    }
+    const footer = { footerData: new NewerFooterData() };
+    const lines = Object.freeze(["~/workspace", "stats"]);
+    const render = function (this: typeof footer) {
+      const status = [...this.footerData.getExtensionStatuses().values()];
+      return status.length ? [...lines, this.footerData.getAccount(), ...status] : lines;
+    };
+
+    expect(renderFooterWithTelegramStatusRight(footer as unknown as FooterComponent, render as never, 24))
+      .toEqual(["~/workspace", "stats", "     telegram+ connected"]);
+    expect(lines).toEqual(["~/workspace", "stats"]);
+  });
+
   it("uses the original renderer once when Telegram status is absent", () => {
     const { footer } = createFooter(new Map([["goal", "goal active"]]));
     const render = vi.fn(renderTestFooter);
@@ -142,6 +160,20 @@ describe("installAlignmentOn", () => {
     const instance = new (Footer as unknown as new () => { render(w: number): string[] })();
     expect(instance.render(20)).toEqual(["original"]);
     expect(original).toBeDefined();
+  });
+
+  const statuses = { getExtensionStatuses: () => new Map([[TELEGRAM_STATUS_KEY, "telegram+"]]) };
+  it.each([
+    ["has no footerData", {}],
+    ["keeps its statuses elsewhere", { footerData: {} }],
+    ["keeps its statuses in another form", { footerData: { getExtensionStatuses: () => ["telegram+"] } }],
+    ["does not let its data be replaced", Object.defineProperty({}, "footerData", { get: () => statuses })],
+  ])("leaves the footer to Pi when it %s", (_name, shape) => {
+    class NewerFooter { render(): string[] { return ["drawn by Pi"]; } }
+    expect(installAlignmentOn(NewerFooter)).toBe(true);
+    const footer = Object.defineProperties(new NewerFooter(), Object.getOwnPropertyDescriptors(shape));
+    expect(footer.render()).toEqual(["drawn by Pi"]);
+    expect(footer.render()).toEqual(["drawn by Pi"]);
   });
 
   it("never throws for a non-constructor or render-less candidate", () => {

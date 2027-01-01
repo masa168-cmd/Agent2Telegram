@@ -1,6 +1,7 @@
 import type { AnyModel, Api, Model, Provider } from "@earendil-works/pi-ai";
 import type { ExtensionAPI, ExtensionContext, SettingsManager } from "@earendil-works/pi-coding-agent";
 import type { CapturedAgentSession } from "../captured-session.ts";
+import { getSessionGap, missingPiInterface } from "../session-capture.ts";
 import { readBudget, validateBudget, type ModelBudget } from "./config.ts";
 
 const keyOf = (model: { provider: string; id: string }) => `${model.provider}/${model.id}`;
@@ -23,7 +24,12 @@ export type BudgetRuntimeDeps = {
   captureOperation(): () => boolean;
 };
 
-/** Pi 1.4.0 instance-only compatibility adapter, NOT an official extension override hook. */
+function missingMethod<T extends object>(owner: string, target: T | undefined, names: (keyof T & string)[]): string | undefined {
+  const name = names.find(n => typeof target?.[n] !== "function");
+  return name && `${owner}.${name}`;
+}
+
+/** Instance-only compatibility adapter for one Pi method, NOT an official extension override hook. */
 export class ContextBudgetRuntime {
   private epoch = 0;
   private owner?: BudgetLease;
@@ -37,9 +43,15 @@ export class ContextBudgetRuntime {
 
   capture(ctx: ExtensionContext): BudgetLease {
     const session = this.deps.getSession();
-    if (!session?.settingsManager || typeof session.settingsManager.getCompactionSettings !== "function"
-      || typeof session.settingsManager.getCompactionReserveTokens !== "function"
-      || !this.deps.supported()) throw new Error("预算需要 Pi 1.4.0 或 1.5.0 的有效会话桥接；未应用，请通过 SSH 检查加载状态。");
+    if (!session || !this.deps.supported()) throw new Error("没有取到可用的 Pi 会话桥接；预算未应用，请通过 SSH 检查加载状态。");
+    // Everything this adapter calls is checked first: a budget is applied completely or not at all.
+    const missing = !session.settingsManager ? "AgentSession.settingsManager"
+      : missingMethod("SettingsManager", session.settingsManager, ["getCompactionSettings", RESERVE_METHOD])
+        ?? missingMethod("ModelRegistry", ctx.modelRegistry, ["find", "getAvailable", "getProvider",
+          "getRegisteredNativeProvider", "getRegisteredProviderConfig"])
+        ?? missingMethod("ExtensionAPI", this.pi, ["registerProvider", "unregisterProvider"]);
+    const reason = getSessionGap() ?? (missing && missingPiInterface(missing));
+    if (reason) throw new Error(`${reason}；预算未应用，此 Pi 沿用自己的窗口与压缩设置。`);
     const lease = { ctx, session, cwd: ctx.cwd, id: ctx.sessionManager.getSessionId(), epoch: this.epoch,
       currentOperation: this.deps.captureOperation() };
     this.assertCurrent(lease);

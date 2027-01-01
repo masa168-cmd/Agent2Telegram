@@ -46,7 +46,7 @@ class SessionSelectorComponent {
       },
     ],
     selectedIndex: 1,
-    currentSessionCanonicalPath: "/s/b.jsonl",
+    isCurrentSessionPath: (path: string) => path === "/s/b.jsonl",
   };
   scope: "current" | "all" = "current";
   mode = "list";

@@ -6,7 +6,7 @@
 
 | Agent | 状态 | 接入方式 |
 | --- | --- | --- |
-| [Pi coding agent](https://pi.dev) 1.4.0 | 可用 | Pi 扩展 + 常驻网关 |
+| [Pi coding agent](https://pi.dev)（不限版本） | 可用，实际跑过 1.4.0、1.5.0、1.12.0 | Pi 扩展 + 常驻网关 |
 | [Claude Code](https://code.claude.com) 2.1.316+ | 可用 | Claude Code 插件（mod）+ 常驻网关 |
 | [Codex](https://github.com/openai/codex) CLI 0.166+ | 可用 | 网关直连 Codex 的共享 app-server（不装插件） |
 
@@ -98,7 +98,7 @@ a2t enable codex    # 该目录在终端里运行的 Codex 会话约 5 秒内自
 - 一个刚启动、还没对话过的 Codex 会话，第一轮只在结束后发回最终回复；从第二轮起正常显示「正在输入…」。
 - VS Code 里的 Codex 会话不在支持范围内。
 
-**Pi** 的命令、菜单与话题规则见 [docs/pi.md](docs/pi.md)。
+**Pi** 的命令、菜单与话题规则见 [docs/pi.md](docs/pi.md)。Pi 换版本后若缺少插件要用的接口，只停用对应功能并说明缺什么，聊天、`/stop`、`/status` 仍可用（[版本与降级](docs/pi.md#版本与降级)）；Pi 也可以放在容器里、网关留在主机上（[在容器里运行](docs/pi.md#在容器里运行)）。
 
 ## a2t 命令
 

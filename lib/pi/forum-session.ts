@@ -88,7 +88,9 @@ export class ForumSession {
     };
     const client = this.deps.createClient?.(clientDeps) ?? new GatewayClient(clientDeps);
     this.client = client;
-    client.start({ cwd: canonicalCwd(ctx.cwd), claudeSessionId: sessionId, pid: process.pid,
+    // In a container this pid means nothing to the gateway, or names another process there.
+    const pid = process.env.A2T_PID_UNAVAILABLE === "1" ? {} : { pid: process.pid };
+    client.start({ cwd: canonicalCwd(ctx.cwd), claudeSessionId: sessionId, ...pid,
       ...(process.env.TMUX_PANE ? { pane: process.env.TMUX_PANE } : {}),
       ...(legacy ? { legacyThreadId: legacy } : {}) });
   }

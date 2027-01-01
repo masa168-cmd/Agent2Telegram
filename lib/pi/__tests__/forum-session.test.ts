@@ -55,6 +55,16 @@ describe("ForumSession over the agent2telegram gateway", () => {
     expect(t.onChange).toHaveBeenCalled();
   });
 
+  it.each([["1", false], ["0", true], ["", true]])("with A2T_PID_UNAVAILABLE=%j registers a pid: %s", async (value, sent) => {
+    vi.stubEnv("A2T_PID_UNAVAILABLE", value);
+    try {
+      const t = setup();
+      await t.forum.prepare(t.ctx());
+      expect("pid" in t.clients[0]!.open!).toBe(sent);
+      expect(t.clients[0]!.open).toMatchObject({ cwd: "/work/alpha", claudeSessionId: "s1" });
+    } finally { vi.unstubAllEnvs(); }
+  });
+
   it("opens one connection when two syncs prepare at once", async () => {
     const t = setup();
     await Promise.all([t.forum.prepare(t.ctx()), t.forum.prepare(t.ctx())]);

@@ -199,7 +199,9 @@ async function serveAgent(spec: AgentSpec, stopping: () => boolean, onStop: Arra
             legacyThreadId: num(body.legacyThreadId) });
         } else if (req.url === "/poll") {
           const ids = Array.isArray(body.messageIds) ? body.messageIds.filter((id): id is number => typeof id === "number") : [];
-          reply = await gateway.poll(connId, POLL_HOLD_MS, ids);
+          const left = new AbortController();
+          res.once("close", () => { if (!res.writableFinished) left.abort(); });
+          reply = await gateway.poll(connId, POLL_HOLD_MS, ids, left.signal);
         } else if (req.url === "/close") gateway.close(connId);
         else if (req.url === "/sessions") reply = { sessions: gateway.listSessions() };
         else if (req.url === "/turn-start") gateway.turnStarted(connId);

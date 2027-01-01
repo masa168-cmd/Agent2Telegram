@@ -13,10 +13,25 @@ describe("formatTelegramStatusLine", () => {
       pollingActive: true,
       paired: true,
       error: "boom",
-      unsupported: "Unsupported pi version 1.3.0; requires 1.4.0",
+      unsupported: "Unsupported OMP version 18.13.0; requires 18.12.x",
+      limited: "终端菜单不可用",
     });
-    expect(result).toContain("Unsupported pi version 1.3.0");
+    expect(result).toContain("Unsupported OMP version 18.13.0");
     expect(result).not.toContain("boom");
+    expect(result).not.toContain("终端菜单不可用");
+  });
+
+  it("adds what this host cannot do after the normal state", () => {
+    const result = formatTelegramStatusLine(theme, {
+      hasBotToken: true,
+      pollingActive: true,
+      paired: true,
+      connected: true,
+      current: true,
+      limited: "终端菜单不可用：此 Pi 缺少接口 TUI.setFocus",
+    });
+    expect(result).toContain("connected(current)");
+    expect(result).toContain("[warning]终端菜单不可用：此 Pi 缺少接口 TUI.setFocus[/warning]");
   });
 
   it("shows error state", () => {

@@ -378,6 +378,22 @@ describe("CodexBridge and turns that end while the gateway is away", () => {
     await running;
   });
 
+  it("gives the topic back to the session that had it, whichever one the app-server names first", async () => {
+    const threads: Thread[] = [{ id: "t1", cwd: "/work/a", onDisk: true }, { id: "t2", cwd: "/work/a", onDisk: true }];
+    const first = setup(threads);
+    await first.bridge.scan();
+    threads.reverse();
+    const back = setup(threads, undefined, { dataDir: first.dataDir });
+    await back.bridge.scan();
+    await back.say("go on");
+    await vi.waitFor(() => expect(back.codex.calls.at(-1)).toMatchObject({ method: "turn/start", params: { threadId: "t1" } }));
+    // Once it is closed, the other one gets it.
+    threads.pop();
+    await back.bridge.scan();
+    await back.say("and you");
+    await vi.waitFor(() => expect(back.codex.calls.at(-1)).toMatchObject({ method: "turn/start", params: { threadId: "t2" } }));
+  });
+
   it("keeps the place of every thread, up to the latest 100", async () => {
     const threads: Thread[] = [{ id: "t1", cwd: "/work/a", onDisk: true }, { id: "t2", cwd: "/work/b", onDisk: true }];
     const both = new Set(["/work/a", "/work/b"]);

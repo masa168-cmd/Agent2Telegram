@@ -5,7 +5,7 @@ import { forumBotId, forumTopicKey, forumTopicName } from "../core/forum-binding
 import { escapeHtml } from "../core/html.ts";
 import { markdownToTelegramHtml } from "../core/markdown.ts";
 import { richMarkdownForTables } from "../core/rich-message.ts";
-import { TelegramApiRequestError } from "../core/telegram-api.ts";
+import { heldBackBy, isServerFailure } from "../core/telegram-api.ts";
 import type { TelegramConfig, TelegramMessage, TelegramTransport, TelegramUpdate } from "../core/types.ts";
 import { runtimeDir } from "./paths.ts";
 import type { RestartJob } from "./restart-helper.ts";
@@ -191,28 +191,20 @@ const NO_USER_TEXT = "还没有设置你的 Telegram 用户 ID：在终端运行
 export const botKey = forumBotId;
 
 /**
- * Final answers that could not reach Telegram because the network was down or
- * its rate limit outlasted every try: kept in memory (a gateway restart drops
- * them), at most this many, oldest dropped first, and tried again every
- * OUTBOX_RETRY_MS until they go through.
+ * Final answers that could not reach Telegram because the network or Telegram
+ * was down, or its rate limit outlasted every try: kept in memory (a gateway
+ * restart drops them), at most this many, oldest dropped first, and tried again
+ * every OUTBOX_RETRY_MS until they go through.
  */
 const OUTBOX_LIMIT = 50;
 const OUTBOX_RETRY_MS = 5_000;
-/** `rich`: the same answer as a Rich Message, when it has a table (the transport falls back to `html`). */
-type HeldAnswer = { chatId: number; threadId: number; html: string; rich?: string; at: number };
-
-/** The request never reached Telegram (no answer at all), as opposed to Telegram refusing it. */
-export function isNetworkFailure(error: unknown): boolean {
-  const text = error instanceof Error ? error.message : String(error);
-  return text.startsWith("Telegram API request failed")
-    || /\bfetch failed\b|ECONNRESET|ECONNREFUSED|ETIMEDOUT|ENOTFOUND|EAI_AGAIN|UND_ERR|socket hang up|network(?:\s|_)?error/i.test(text);
-}
-
-/** What holds a message back for now, so that it can go through later; undefined when Telegram refused the message itself. */
-function heldBackBy(error: unknown): string | undefined {
-  if (isNetworkFailure(error)) return "网络中断";
-  return error instanceof TelegramApiRequestError && error.retryAfterMs !== undefined ? "Telegram 限流" : undefined;
-}
+/** Telegram's server can also fail on one message alone: that one is given up after this time, as the others wait behind it. */
+const SERVER_FAILURE_LIMIT_MS = 60 * 60_000;
+/**
+ * `rich`: the same answer as a Rich Message, when it has a table (the transport falls back to `html`).
+ * `failingSince`: when Telegram's server began to fail on it, every time since.
+ */
+type HeldAnswer = { chatId: number; threadId: number; html: string; rich?: string; at: number; failingSince?: number };
 
 /** Said above an answer that comes late: why, and how old it is. */
 function lateNote(why: string, ageMs: number): string {
@@ -585,7 +577,7 @@ export class BotGateway {
   async handleUpdate(update: TelegramUpdate): Promise<void> {
     if (this.rich && await this.handleRichUpdate(update)) return;
     if (update.callback_query) {
-      this.handleCallback(update.callback_query);
+      await this.handleCallback(update.callback_query);
       return;
     }
     const message = update.message;
@@ -765,18 +757,22 @@ export class BotGateway {
   }
 
   /**
-   * `/turn-complete`: take a finished answer over from Claude Code, which keeps it and brings it again after
-   * the next registration unless told `{}`. So that comes within `timeoutMs`, also while Telegram holds the
-   * message back, and for a refused answer too: another try would be refused as well.
+   * `/turn-complete`: take a finished answer over from Claude Code, or from Pi when that could not send it itself.
+   * They keep it and bring it again after the next registration only when told `unknown`. So the reply comes
+   * within `timeoutMs`, also while Telegram holds the message back, and for a refused answer too: another try
+   * would be refused as well. `held`: answers still wait here, so Pi brings the next ones too, for their order.
    */
-  async takeAnswer(connId: string, answer: string, isAborted: boolean, ageMs: number, timeoutMs: number): Promise<{ unknown?: true }> {
+  async takeAnswer(connId: string, answer: string, isAborted: boolean, ageMs: number, timeoutMs: number,
+  ): Promise<{ unknown?: true; held?: true }> {
     if (!this.sessions.has(connId)) return { unknown: true };
+    let isHeld = true;
     const sending = this.turnCompleted(connId, answer, isAborted, ageMs)
-      .catch(error => this.deps.log?.(`answer not sent: ${String(error)}`));
+      .catch(error => this.deps.log?.(`answer not sent: ${String(error)}`))
+      .then(() => { isHeld = this.outbox.length > 0; });
     let timer: ReturnType<typeof setTimeout> | undefined;
     await Promise.race([sending, new Promise(done => { timer = setTimeout(done, timeoutMs); })]);
     clearTimeout(timer);
-    return {};
+    return isHeld ? { held: true } : {};
   }
 
   /** `ageMs`: how long ago the turn ended, when its answer had to wait for the gateway. */
@@ -807,7 +803,7 @@ export class BotGateway {
     } catch (error) {
       const why = heldBackBy(error);
       if (why) { this.hold(held, why); return; }
-      if (!isThreadGone(error)) throw error;
+      if (!isThreadGone(error) || this.rich) throw error; // Pi would go on in the old topic
       // The topic was deleted in Telegram: make a new one and send there once.
       await this.forgetTopic(session, held.threadId);
       const threadId = session.threadId ?? await this.ensureTopic(session);
@@ -855,7 +851,8 @@ export class BotGateway {
         await this.send(answer, lateNote(answer.why, this.now() - answer.at));
         sent += 1;
       } catch (error) {
-        if (heldBackBy(error)) break;
+        answer.failingSince = isServerFailure(error) ? answer.failingSince ?? this.now() : undefined;
+        if (heldBackBy(error) && this.now() - (answer.failingSince ?? this.now()) < SERVER_FAILURE_LIMIT_MS) break;
         // Telegram refused it (topic deleted, …): it will not go through later either.
         this.deps.log?.(`held answer dropped: ${String(error)}`);
       }
@@ -865,20 +862,37 @@ export class BotGateway {
   }
 
   /**
-   * Show a question with one button per label in the session's topic. Returns
-   * false when there is no topic to show it in (the terminal then answers alone).
+   * Show a question with one button per label in the session's topic. `shown` is
+   * false when there is no topic to show it in, or Telegram refuses it (the
+   * terminal then answers alone); with `held` it is to be asked for again.
+   * `shownIn`: the message that shows it already, as an earlier gateway sent it.
    */
-  async openPrompt(connId: string, id: string, title: string, body: string, labels: string[], textLabel?: string): Promise<boolean> {
-    const session = this.sessions.get(connId);
-    const config = this.deps.getConfig();
-    if (!session || session.threadId === undefined || config.forumChatId === undefined || !id || this.pending.has(id)
-      || labels.length === 0) return false;
-    const rows = labels.map((text, index) => [{ text, value: `p:${id}:${index}` }]);
-    const text = body ? `<b>${escapeHtml(title)}</b>\n<pre>${escapeHtml(body.slice(0, 1500))}</pre>` : `<b>${escapeHtml(title)}</b>`;
-    const sent = await this.deps.transport.sendButtons(config.forumChatId, text, rows, session.threadId);
-    this.pending.set(id, { connId, messageId: sent.message_id, title, labels, waiters: [],
-      ...(textLabel && labels.includes(textLabel) ? { textLabel } : {}) });
-    return true;
+  openPrompt(connId: string, id: string, title: string, body: string, labels: string[], textLabel?: string,
+    shownIn?: number): Promise<{ shown: true; messageId: number } | { shown: false; held?: true }> {
+    // In turn: while Telegram's rate limit holds it back, the session already asks for it again.
+    return this.inTurn(`card ${id}`, async () => {
+      const session = this.sessions.get(connId);
+      const config = this.deps.getConfig();
+      if (!session || session.threadId === undefined || config.forumChatId === undefined || !id || labels.length === 0) return { shown: false };
+      const known = this.pending.get(id);
+      if (known) return known.connId === connId ? { shown: true, messageId: known.messageId } : { shown: false };
+      let messageId = shownIn;
+      if (messageId === undefined) {
+        const rows = labels.map((text, index) => [{ text, value: `p:${id}:${index}` }]);
+        const text = body ? `<b>${escapeHtml(title)}</b>\n<pre>${escapeHtml(body.slice(0, 1500))}</pre>` : `<b>${escapeHtml(title)}</b>`;
+        try {
+          messageId = (await this.deps.transport.sendButtons(config.forumChatId, text, rows, session.threadId)).message_id;
+        } catch (error) {
+          if (heldBackBy(error)) return { shown: false, held: true };
+          this.deps.log?.(`question not shown: ${String(error)}`);
+          return { shown: false };
+        }
+      }
+      // Whether `textLabel` was tapped before, only the earlier gateway knew: a text then counts as the answer.
+      this.pending.set(id, { connId, messageId, title, labels, waiters: [],
+        ...(textLabel && labels.includes(textLabel) ? { textLabel, awaitingText: shownIn !== undefined } : {}) });
+      return { shown: true, messageId };
+    });
   }
 
   /** Long-poll for the Telegram answer; `{ pending }` after `timeoutMs`. */
@@ -917,7 +931,7 @@ export class BotGateway {
     if (entry.answer === undefined) this.editCard(id, entry, "已在终端处理。");
   }
 
-  private handleCallback(query: NonNullable<TelegramUpdate["callback_query"]>): void {
+  private async handleCallback(query: NonNullable<TelegramUpdate["callback_query"]>): Promise<void> {
     const config = this.deps.getConfig();
     const match = query.data?.match(/^p:([\w-]{1,40}):(\d+)$/);
     if (!match) return;
@@ -925,10 +939,12 @@ export class BotGateway {
       this.inBackground(this.deps.transport.answerCallbackQuery(query.id));
       return;
     }
+    // As in awaitedSession: after a restart, its session first has to bring the question here again.
+    while (!this.pending.has(match[1]!) && this.now() < (this.deps.sessionsBackBy ?? 0)) await new Promise(done => setTimeout(done, 100));
     const entry = this.pending.get(match[1]!);
     const label = entry?.labels[Number(match[2])];
     if (!entry || entry.done || entry.answer !== undefined || label === undefined) {
-      this.inBackground(this.deps.transport.answerCallbackQuery(query.id, "已处理"));
+      this.inBackground(this.deps.transport.answerCallbackQuery(query.id, entry ? "已处理" : "这张卡片已处理或已失效，请看终端。"));
       return;
     }
     this.inBackground(this.deps.transport.answerCallbackQuery(query.id, label));

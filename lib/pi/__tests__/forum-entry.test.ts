@@ -11,7 +11,8 @@ import type { GatewayClientDeps, GatewayOpen } from "../gateway-client.ts";
 import extension from "../../../index.ts";
 
 // The agent2telegram gateway, faked: the test says when it connects and which updates it hands over.
-type FakeGateway = { deps: GatewayClientDeps; open?: GatewayOpen; stopped: boolean; replaced?: boolean; buttons: number[] };
+type FakeGateway = { deps: GatewayClientDeps; open?: GatewayOpen; stopped: boolean; replaced?: boolean; buttons: number[];
+  /** Answers it was given to send later, and whether some still wait there. */ answers: string[]; isHolding: boolean };
 const mock = vi.hoisted(() => ({ session: undefined as any, gateway: undefined as FakeGateway | undefined,
   goodbye: undefined as Promise<void> | undefined,
   /** Set: this Pi hands over no session object and no terminal, for this reason. */ gap: undefined as string | undefined }));
@@ -29,10 +30,12 @@ vi.mock("../tui-bridge.ts", async importOriginal => ({ ...await importOriginal<t
 vi.mock("../gateway-client.ts", async importOriginal => ({ ...await importOriginal<typeof import("../gateway-client.ts")>(),
   GatewayClient: class {
     private readonly fake: FakeGateway;
-    constructor(deps: GatewayClientDeps) { this.fake = mock.gateway = { deps, stopped: false, buttons: [] }; }
+    constructor(deps: GatewayClientDeps) { this.fake = mock.gateway = { deps, stopped: false, buttons: [], answers: [], isHolding: false }; }
     start(open: GatewayOpen) { mock.gateway!.open = open; }
     stop(replaced?: boolean) { Object.assign(this.fake, { stopped: true, replaced }); return mock.goodbye ?? Promise.resolve(); }
     rememberButton(id: number) { mock.gateway!.buttons.push(id); }
+    giveAnswer(text: string) { this.fake.answers.push(text); }
+    get isHolding() { return this.fake.isHolding; }
     listSessions() { return Promise.resolve([]); }
   } }));
 
@@ -298,6 +301,29 @@ describe("real extension entry wired to fake Pi and Telegram (offline)", () => {
     await f.emit("message_end", { message: { role: "assistant", content: [{ type: "text", text: "while offline" }] } });
     await new Promise(resolve => setTimeout(resolve, 50));
     expect(f.calls.some(c => c.method === "sendMessage" && String(c.body.text).includes("while offline"))).toBe(false);
+  });
+  it("gives the gateway an answer Telegram cannot take now, whole, and the next ones while it waits there", async () => {
+    const f = await setup();
+    const answer = (text: string) => f.emit("message_end", { message: { role: "assistant", content: [{ type: "text", text }] } });
+    const code = `\`\`\`ts\n${"let x = 1;\n".repeat(500)}\`\`\``;
+    const down = async (): Promise<Response> => { throw new TypeError("fetch failed"); };
+    const failing = async () => new Response("<html>502</html>", { status: 502 });
+    const refused = async () => Response.json({ ok: false, description: "Bad Request: no" }, { status: 400 });
+    f.fetchMock.mockImplementationOnce(down);
+    await answer(`offline\n\n${code}`);
+    f.fetchMock.mockImplementationOnce(failing).mockImplementationOnce(failing); // as HTML, then as plain text
+    await answer("Telegram fails");
+    f.fetchMock.mockImplementationOnce(refused).mockImplementationOnce(refused);
+    await answer("refused");
+    expect(f.gateway().answers).toEqual([`offline\n\n${code}`, "Telegram fails"]);
+    f.gateway().isHolding = true;
+    await answer("behind them");
+    expect(f.gateway().answers.at(-1)).toBe("behind them");
+    f.gateway().isHolding = false;
+    await answer("direct again");
+    expect(f.gateway().answers).toHaveLength(3);
+    expect(f.texts().filter(text => !text.includes("本话题对应目录"))).toEqual(["direct again"]);
+    expect(f.calls.some(c => c.method === "sendDocument")).toBe(false);
   });
   it.each([["a2t disable / enable", false], ["a restart of the gateway", true]])("announces itself again when it comes back after %s", async (_name, isDown) => {
     const f = await setup();

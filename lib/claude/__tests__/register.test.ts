@@ -22,12 +22,14 @@ async function session() {
   };
   await load();
 
-  const gateway = { isDown: false, isKnown: false, refusal: undefined as string | undefined, openMs: 0, hasTopic: false, replyMs: 0, taken: [] as Answer[], opened: [] as string[], counts: [] as unknown[], events: [] as object[] };
+  const gateway = { isDown: false, isKnown: false, refusal: undefined as string | undefined, openMs: 0, hasTopic: false, replyMs: 0, taken: [] as Answer[], opened: [] as string[], counts: [] as unknown[], events: [] as object[],
+    /** The questions it was asked to show (not while `isHeld`) and to take back, and how one of them is answered. */ cards: [] as Record<string, unknown>[], takenBack: [] as unknown[], isHeld: false, tap: undefined as ((label: string) => void) | undefined };
   /** What Claude Code keeps for the plugin (`$.state`), and the prompts it got: the first one runs, the others wait until it is idle. */
   const state = new Map<string, unknown>();
   const claude = { got: [] as string[], started: 0, starts: [] as (() => void)[], aborted: [] as string[] };
   let endPoll: (() => void) | undefined;
   let breakPoll: (() => void) | undefined;
+  let breakWait: (() => void) | undefined;
   const answer = async (path: string, body: Answer & { cwd: string; taken?: number }): Promise<unknown> => {
     if (path === "/open") {
       gateway.opened.push(body.cwd);
@@ -38,6 +40,13 @@ async function session() {
       gateway.hasTopic = true;
       return gateway.isKnown ? { ok: true, threadId: 77, notices: [] } : { ok: false, reason: gateway.refusal, quiet: true };
     }
+    if (path === "/prompt") {
+      if (!gateway.isKnown || gateway.isHeld) return { shown: false, held: gateway.isHeld };
+      gateway.cards.push(body);
+      return { shown: true, messageId: 321 };
+    }
+    if (path === "/resolve") gateway.takenBack.push((body as unknown as { id: string }).id);
+    if (path === "/wait") return new Promise((done, fail) => { gateway.tap = label => done({ answer: label }); breakWait = () => fail(new Error("socket hang up")); });
     if (!gateway.isKnown) return { unknown: true };
     if (path === "/poll") {
       if (gateway.events.length === 0) await new Promise<void>((done, fail) => { endPoll = done; breakPoll = () => fail(new Error("socket hang up")); });
@@ -87,9 +96,9 @@ async function session() {
       ui: { log: () => undefined },
     } };
   };
-  const fire = (name: string, e: Record<string, unknown>) => {
+  const fire = (name: string, e: Record<string, unknown>, next: (e: unknown) => Promise<unknown> = async () => ({})) => {
     const { hook, $ } = engine();
-    return { hook, done: hooks.get(name)!($, e, async () => ({})) };
+    return { hook, done: hooks.get(name)!($, e, next) };
   };
   const pass = (ms = 0) => vi.advanceTimersByTimeAsync(ms);
   return {
@@ -113,13 +122,20 @@ async function session() {
     /** A second one is a /resume. */
     start: async (isInteractive = true) => { await fire("session.start", { cwd: "/work/alpha", isInteractive }).done; await pass(); },
     /** A turn ends with this answer. Returns its hook, which has answered Claude Code without waiting for Telegram. */
-    finish: async (text: string, turnId = "t") => {
-      const { hook, done } = fire("turn.complete", { turnId, answer: text, reason: "answer", isAborted: false });
+    finish: async (text: string, turnId = "t", agentId?: string) => {
+      const { hook, done } = fire("turn.complete", { turnId, agentId, answer: text, reason: "answer", isAborted: false });
       await done;
       await pass();
       return hook;
     },
-    stopGateway: async () => { gateway.isDown = true; gateway.isKnown = false; breakPoll?.(); await pass(); },
+    /** Claude Code asks whether it may run a command, until `answerInTerminal`. */
+    mayRun: (command: string, agent_id?: string) => {
+      const dialog = new AbortController();
+      const next = Object.assign(async () => "terminal", { signal: dialog.signal });
+      const decided = fire("classic.PermissionRequest", { agent_id, tool_name: "Bash", tool_input: { command } }, next).done;
+      return { decided, answerInTerminal: () => dialog.abort() };
+    },
+    stopGateway: async () => { gateway.isDown = true; gateway.isKnown = false; breakPoll?.(); breakWait?.(); await pass(); },
     startGateway: async () => { gateway.isDown = false; await pass(5_000); },
     texts: () => gateway.taken.map(taken => taken.answer),
   };
@@ -266,6 +282,96 @@ describe("Claude Code plugin: answers and the gateway's restart", () => {
     await t.pass(60_000);
     expect(t.gateway.opened).toEqual([]);
     expect(t.texts()).toEqual([]);
+  });
+});
+
+describe("Claude Code plugin: a question in the topic and the gateway's restart", () => {
+  beforeEach(() => { vi.useFakeTimers(); });
+  afterEach(() => { vi.useRealTimers(); });
+
+  it("goes on with the card it showed once the gateway is back, which then brings the answer", async () => {
+    const t = await session();
+    await t.start();
+    const { decided } = t.mayRun("ls");
+    await t.pass();
+    for (let restarts = 1; restarts <= 2; restarts++) {
+      await t.stopGateway();
+      await t.startGateway();
+      await t.pass(1_000);
+      expect(t.gateway.cards).toHaveLength(1 + restarts);
+      expect(t.gateway.cards.at(-1)).toEqual({ ...t.gateway.cards[0], messageId: 321 });
+    }
+    t.gateway.tap!("✅ 允许");
+    expect(await decided).toEqual({ decision: { behavior: "allow" } });
+  });
+
+  it("shows one that came up while the gateway was away, also when Telegram cannot take it at once", async () => {
+    const t = await session();
+    await t.start();
+    await t.stopGateway();
+    const { decided } = t.mayRun("ls");
+    t.gateway.isHeld = true;
+    await t.startGateway();
+    await t.pass(1_000);
+    expect(t.gateway.cards).toEqual([]);
+    t.gateway.isHeld = false;
+    await t.pass(1_000);
+    expect(t.gateway.cards).toEqual([expect.objectContaining({ title: "Claude 请求使用 Bash", body: "ls" })]);
+    t.gateway.tap!("❌ 拒绝");
+    expect(await decided).toMatchObject({ decision: { behavior: "deny" } });
+  });
+
+  it("leaves it alone when the terminal has answered meanwhile", async () => {
+    const t = await session();
+    await t.start();
+    const { decided, answerInTerminal } = t.mayRun("ls");
+    await t.pass();
+    await t.stopGateway();
+    answerInTerminal();
+    expect(await decided).toBe("terminal");
+    await t.startGateway();
+    await t.pass(60_000);
+    expect(t.gateway.cards).toHaveLength(1);
+  });
+
+  it("takes the buttons back when the turn is over: Claude Code may not say that the terminal has answered", async () => {
+    const t = await session();
+    await t.start();
+    const ofMain = t.mayRun("ls");
+    await t.pass();
+    const ofAgent = t.mayRun("pwd", "a1");
+    await t.pass();
+    const ids = t.gateway.cards.map(card => card.id);
+    await t.finish("done");
+    expect(t.gateway.takenBack).toEqual(ids.slice(0, 1)); // the agent works on in the background
+    expect(await ofMain.decided).toBe("terminal");
+    await t.finish("agent done", "t2", "a1");
+    expect(t.gateway.takenBack).toEqual(ids);
+    expect(await ofAgent.decided).toBe("terminal");
+    await t.stopGateway();
+    await t.startGateway();
+    await t.pass(60_000);
+    expect(t.gateway.cards).toHaveLength(2);
+  });
+
+  it("gives it up when the directory is not enabled any more", async () => {
+    const t = await session();
+    await t.start();
+    const { decided } = t.mayRun("ls");
+    await t.pass();
+    await t.stopGateway();
+    t.gateway.refusal = "此目录未开启 Telegram";
+    await t.startGateway();
+    await t.pass(1_000);
+    expect(await decided).toBe("terminal");
+  });
+
+  it("asks only the terminal while the gateway refuses the session", async () => {
+    const t = await session();
+    t.gateway.refusal = "此目录未开启 Telegram";
+    await t.start();
+    expect(await t.mayRun("ls").decided).toBe("terminal");
+    expect(t.gateway.cards).toEqual([]);
   });
 });
 

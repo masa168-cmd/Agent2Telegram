@@ -64,7 +64,7 @@ function setup(initial: TelegramConfig = { botToken: TOKEN, forumChatId: CHAT, a
     sessionsBackBy: options.sessionsBackBy,
     typingIntervalMs: 1_000,
   });
-  return { gateway, dataDir, sent, buttons, logged, api, sendText, sendChatAction, editText, answerCallbackQuery, startRestart,
+  return { gateway, dataDir, sent, buttons, logged, api, sendText, sendButtons, sendChatAction, editText, answerCallbackQuery, startRestart,
     getConfig: () => config, setReopenError: (text: string | undefined) => { reopenError = text; } };
 }
 
@@ -910,6 +910,36 @@ describe("BotGateway answers", () => {
     expect(t.gateway.heldAnswers).toBe(0);
   });
 
+  it("holds answers while Telegram's server fails, but lets one it cannot take block the others for an hour at most", async () => {
+    vi.useFakeTimers();
+    const t = setup();
+    await t.gateway.open({ connId: "a", cwd: "/work/alpha" });
+    const minutes = (count: number) => vi.advanceTimersByTimeAsync(count * 60_000);
+    const serverDown = new TelegramApiRequestError("Bad Gateway", undefined, 502);
+    let failure = (_text: string): Error | undefined => serverDown;
+    t.sendText.mockImplementation(async (chatId, text, threadId) => {
+      const error = failure(text);
+      if (error) throw error;
+      t.sent.push({ chatId, text, threadId });
+      return [{ message_id: t.sent.length }];
+    });
+    await t.gateway.turnCompleted("a", "bad", false);
+    await t.gateway.turnCompleted("a", "good", false);
+    await minutes(50);
+    failure = () => new Error("Telegram API request failed: fetch failed"); // that can last
+    await minutes(120);
+    failure = () => serverDown;
+    await minutes(30);
+    expect(t.gateway.heldAnswers).toBe(2);
+    failure = text => text.endsWith("bad") ? serverDown : undefined;
+    await minutes(29);
+    expect(t.sent).toEqual([]);
+    await minutes(2);
+    expect(t.sent.map(m => m.text)).toEqual(["（Telegram 故障，补发 230 分钟前的回复）\ngood"]);
+    expect(t.logged).toEqual([expect.stringContaining("Bad Gateway"), expect.stringContaining("resent 1")]);
+    expect(t.gateway.heldAnswers).toBe(0);
+  });
+
   it("still fails an answer Telegram refuses, without holding it", async () => {
     const t = setup();
     await t.gateway.open({ connId: "a", cwd: "/work/alpha" });
@@ -984,12 +1014,31 @@ describe("BotGateway taking over finished answers (/turn-complete)", () => {
     await vi.advanceTimersByTimeAsync(19_999);
     expect(reply).toBeUndefined();
     await vi.advanceTimersByTimeAsync(1);
-    expect(reply).toEqual({});
+    expect(reply).toEqual({ held: true });
     slow.release();
     t.sendText.mockRejectedValueOnce(new Error("Bad Request: can't parse entities"));
     expect(await t.gateway.takeAnswer("a", "refused", false, 0, 20_000)).toEqual({});
     expect(t.logged).toEqual([expect.stringContaining("can't parse entities")]);
     expect(vi.getTimerCount()).toBe(0);
+  });
+
+  it("says while an answer still waits here, so that Pi sends none past it", async () => {
+    vi.useFakeTimers();
+    const t = setup(undefined, { rich: true });
+    await t.gateway.open({ connId: "a", cwd: "/work/alpha" });
+    t.sendText.mockRejectedValueOnce(new Error("Telegram API request failed: fetch failed"));
+    expect(await t.gateway.takeAnswer("a", "one", false, 0, 1_000)).toEqual({ held: true });
+    expect(await t.gateway.takeAnswer("a", "two", false, 0, 1_000)).toEqual({});
+    expect(t.sent.map(m => m.text)).toEqual(["（网络中断，补发不到 1 分钟前的回复）\none", "（网络中断，补发不到 1 分钟前的回复）\ntwo"]);
+  });
+
+  it("makes no new topic for an answer of Pi, which would go on in the old one", async () => {
+    const t = setup(undefined, { rich: true });
+    await t.gateway.open({ connId: "a", cwd: "/work/alpha" });
+    t.sendText.mockRejectedValueOnce(new Error("Bad Request: message thread not found"));
+    expect(await t.gateway.takeAnswer("a", "done", false, 0, 1_000)).toEqual({});
+    expect(t.api.mock.calls.filter(([method]) => method === "createForumTopic")).toHaveLength(1);
+    expect(t.logged).toEqual([expect.stringContaining("thread not found")]);
   });
 
   it("sends the answers of a session in order while Telegram holds the first one back, also when Claude Code exits", async () => {
@@ -1010,7 +1059,7 @@ describe("BotGateway buttons", () => {
   async function withPrompt(labels = ["✅ 允许", "❌ 拒绝"], textLabel?: string) {
     const t = setup();
     await t.gateway.open({ connId: "a", cwd: "/work/alpha" });
-    expect(await t.gateway.openPrompt("a", "p1", "Claude 请求使用 Bash", "rm -rf <build>", labels, textLabel)).toBe(true);
+    expect(await t.gateway.openPrompt("a", "p1", "Claude 请求使用 Bash", "rm -rf <build>", labels, textLabel)).toEqual({ shown: true, messageId: 501 });
     return t;
   }
 
@@ -1045,7 +1094,7 @@ describe("BotGateway buttons", () => {
     expect(await waiting).toEqual({ cancelled: true });
     expect(t.editText.mock.calls[0]![2]).toContain("已在终端处理");
     await t.gateway.handleUpdate(tap("p:p1:0"));
-    expect(t.answerCallbackQuery).toHaveBeenLastCalledWith("cb1", "已处理");
+    expect(t.answerCallbackQuery).toHaveBeenLastCalledWith("cb1", "这张卡片已处理或已失效，请看终端。");
   });
 
   it("takes a session's buttons back when it goes away", async () => {
@@ -1078,9 +1127,68 @@ describe("BotGateway buttons", () => {
   it("does not show buttons without a topic or for an unknown session", async () => {
     const t = setup({ botToken: TOKEN, forumChatId: CHAT });
     await t.gateway.open({ connId: "a", cwd: "/work/alpha" });
-    expect(await t.gateway.openPrompt("a", "p1", "Q", "", ["Yes", "No"])).toBe(false);
-    expect(await t.gateway.openPrompt("zzz", "p2", "Q", "", ["Yes", "No"])).toBe(false);
+    expect(await t.gateway.openPrompt("a", "p1", "Q", "", ["Yes", "No"])).toEqual({ shown: false });
+    expect(await t.gateway.openPrompt("zzz", "p2", "Q", "", ["Yes", "No"])).toEqual({ shown: false });
     expect(t.buttons).toEqual([]);
+  });
+
+  it("shows a question once, though its session asks again while Telegram holds it back", async () => {
+    const t = setup();
+    await t.gateway.open({ connId: "a", cwd: "/work/alpha" });
+    const ask = () => t.gateway.openPrompt("a", "p1", "Q", "", ["Yes", "No"]);
+    t.sendButtons.mockRejectedValueOnce(new TelegramApiRequestError("Too Many Requests: retry after 30", 30));
+    expect(await ask()).toEqual({ shown: false, held: true });
+    const slow = holdNext(t.sendButtons, { message_id: 600 });
+    const both = Promise.all([ask(), ask()]);
+    await slow.started();
+    slow.release();
+    expect(await both).toEqual([{ shown: true, messageId: 600 }, { shown: true, messageId: 600 }]);
+    expect(t.sendButtons).toHaveBeenCalledTimes(2);
+    expect(t.logged).toEqual([]);
+    t.sendButtons.mockRejectedValueOnce(new Error("Bad Request: message thread not found"));
+    expect(await t.gateway.openPrompt("a", "p2", "Q", "", ["Yes", "No"])).toEqual({ shown: false });
+    expect(t.logged).toEqual([expect.stringContaining("thread not found")]);
+  });
+
+  describe("shown by the gateway before this one", () => {
+    /** This gateway has just started. */
+    const restarted = async () => {
+      const t = setup(undefined, { sessionsBackBy: Date.now() + 10_000 });
+      await t.gateway.open({ connId: "a", cwd: "/work/alpha" });
+      return { ...t, takeUp: (labels = ["✅ 允许", "❌ 拒绝"], textLabel?: string) =>
+        t.gateway.openPrompt("a", "p1", "Claude 请求使用 Bash", "ls", labels, textLabel, 321) };
+    };
+
+    it("goes on with the same message, also for a tap that comes before the session has brought it", async () => {
+      const t = await restarted();
+      const tapped = t.gateway.handleUpdate(tap("p:p1:0"));
+      await new Promise(done => setTimeout(done, 20));
+      expect(t.answerCallbackQuery).not.toHaveBeenCalled();
+      expect(await t.takeUp()).toEqual({ shown: true, messageId: 321 });
+      await tapped;
+      expect(await t.takeUp()).toEqual({ shown: true, messageId: 321 }); // only its connection broke: the answer is still there
+      expect(t.buttons).toEqual([]);
+      expect(await t.gateway.wait("p1", 10_000)).toEqual({ answer: "✅ 允许" });
+      await vi.waitFor(() => expect(t.editText).toHaveBeenCalledWith(CHAT, 321, expect.stringContaining("→ ✅ 允许")));
+    });
+
+    it("takes a text as the answer: the custom-input button may have been tapped before", async () => {
+      const t = await restarted();
+      await t.takeUp(["是", "否", "✏️ 自定义输入"], "✏️ 自定义输入");
+      await t.gateway.handleUpdate(topicMessage("看情况再说"));
+      expect(await t.gateway.wait("p1", 10_000)).toEqual({ answer: "看情况再说" });
+    });
+
+    it("says so on a tap when nobody brought it in time", async () => {
+      vi.useFakeTimers();
+      const t = await restarted();
+      const tapped = t.gateway.handleUpdate(tap("p:p1:0"));
+      await vi.advanceTimersByTimeAsync(9_900);
+      expect(t.answerCallbackQuery).not.toHaveBeenCalled();
+      await vi.advanceTimersByTimeAsync(200);
+      await tapped;
+      expect(t.answerCallbackQuery.mock.calls).toEqual([["cb1", "这张卡片已处理或已失效，请看终端。"]]);
+    });
   });
 });
 

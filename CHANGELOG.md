@@ -2,6 +2,14 @@
 
 ## [Unreleased]
 
+- Pi: an answer that Telegram cannot take at that moment is sent later. With the network down for more than about 2 s, or Telegram's servers failing for more than about 4 s, it used to be in the terminal only. Pi now hands it to the gateway, as Claude Code does, and the gateway sends it once it can, in order, with a note such as "（网络中断，补发 3 分钟前的回复）" above it. The answers after it take the same way until none waits. While the gateway is away as well, the last 10 wait in Pi. All of this is in memory only. Long code stays in the text of such an answer instead of coming as a file; pictures and notices of failed tools are not sent again.
+
+- Claude Code and Codex: an answer outlasts a failure of Telegram's servers (HTTP 5xx). After about 4 s of that it was dropped; a broken network and the rate limit were waited for already. It now waits in the same place, with "（Telegram 故障，补发 N 分钟前的回复）". An answer that gets nothing but 5xx for an hour is given up, so that it does not hold up the others.
+
+- Claude Code: permission cards and questions outlast a gateway restart. A tap on one that was still open only said "已处理": nothing was allowed, and the terminal alone could answer. The plugin now brings its open question to the new gateway, and the card in the topic goes on working; a tap in the first 10 s waits for that. A question that comes up while the gateway or Telegram is away gets its card afterwards. `/prompt` replies with the card's `messageId` and takes it back in the same field; `held` in its reply means to ask again. A tap on a card that no session waits for any more says "这张卡片已处理或已失效，请看终端。" A permission card that was answered in the terminal says so again ("已在终端处理。") when the turn is over; it kept its buttons, as Claude Code (2.1.358) no longer tells the plugin.
+
+- Codex: with two sessions in one directory, the topic stays with the one it had when the gateway restarts. The gateway took the first one Codex lists, which is the older one, so messages could reach the wrong session. The one whose answer was posted last now comes first.
+
 - `/restart` also works for a Pi or Claude Code that is the tmux pane's own command (`tmux new pi`). Its pane closed when it exited, and nothing could start it again. The pane now stays (tmux 3.0 or later), and a login shell is opened in it for the start command.
 
 - Pi: answers reach the topic while the gateway is down or restarting. Pi sends them itself, but gave up its topic as soon as the gateway was out of reach. It still does when the gateway refuses it (`a2t disable`).

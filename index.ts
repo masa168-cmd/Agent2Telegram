@@ -320,6 +320,7 @@ export default function piTelegramPlusEx(rawPi: ExtensionAPI): void {
     getSendLease,
     getSession: getActiveSession,
     secrets: secretStore,
+    outbox: forum,
   });
 
   // Only the user set by `a2t setup` may operate this session.

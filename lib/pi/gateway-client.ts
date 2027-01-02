@@ -23,7 +23,7 @@ export type GatewayState =
 
 type Event = { type: "update"; update: TelegramUpdate } | { type: "log"; text: string } | { type: string };
 type Reply = { ok?: boolean; threadId?: number; reason?: string; notices?: string[]; events?: Event[]; unknown?: boolean;
-  handover?: boolean; sessions?: GatewaySession[] };
+  handover?: boolean; held?: boolean; sessions?: GatewaySession[] };
 export type GatewaySession = { cwd: string; threadId?: number; sessionId?: string; pid?: number };
 
 export type GatewayClientDeps = {
@@ -54,6 +54,8 @@ const STOP = /^\/stop(?:@\w+)?$/i;
  */
 const HOLD_MIN_MS = 3_000;
 const HOLD_MAX_MS = 10_000;
+/** So many answers wait here for the gateway at most (Claude Code's plugin keeps as many). */
+const UNSENT_LIMIT = 10;
 
 export function postUnix(socketPath: string, path: string, body: Record<string, unknown>, timeoutMs: number): Promise<Reply | undefined> {
   return new Promise(resolve => {
@@ -88,6 +90,11 @@ export class GatewayClient {
   private polling?: Promise<Reply | undefined>;
   /** Messages waiting to see whether the session is replaced; set while a command may do that. */
   private held?: TelegramUpdate[];
+  /** Final answers for the gateway, oldest first; `giving` while one is on its way. */
+  private readonly unsent: Array<{ text: string; at: number }> = [];
+  private giving = false;
+  /** The gateway said that answers wait there. */
+  private waitsThere = false;
 
   constructor(private readonly deps: GatewayClientDeps) {}
 
@@ -110,8 +117,31 @@ export class GatewayClient {
     void this.run();
   }
 
+  /** A final answer Telegram cannot take now: the gateway keeps it and sends it, in order, once it can. */
+  giveAnswer(text: string): void {
+    this.unsent.push({ text, at: Date.now() });
+    if (this.unsent.length > UNSENT_LIMIT) this.unsent.shift();
+    void this.giveAnswers();
+  }
+
+  /** Such answers still wait, here or at the gateway: one sent directly now would get ahead of them. */
+  get isHolding(): boolean { return this.unsent.length > 0 || this.giving || this.waitsThere; }
+
+  private async giveAnswers(): Promise<void> {
+    if (this.giving) return; // that run takes the new ones too
+    this.giving = true;
+    while (this.connected && this.unsent.length > 0) {
+      const next = this.unsent.shift()!;
+      const reply = await this.post("/turn-complete", { answer: next.text, ageMs: Date.now() - next.at }, POLL_TIMEOUT_MS);
+      if (!reply || reply.unknown) { this.unsent.unshift(next); break; } // again after the next registration
+      this.waitsThere = reply.held === true;
+    }
+    this.giving = false;
+  }
+
   private refuse(reason: string, isDown = false): void {
     this.connected = false;
+    if (!isDown) { this.unsent.length = 0; this.waitsThere = false; } // not for Telegram any more
     if (reason !== this.lastReason) this.deps.onState({ kind: "waiting", reason, isDown });
     this.lastReason = reason;
   }
@@ -135,6 +165,7 @@ export class GatewayClient {
     this.lastReason = undefined;
     for (const notice of reply.notices ?? []) this.deps.onNotice?.(notice);
     this.deps.onState({ kind: "connected", threadId: reply.threadId });
+    void this.giveAnswers();
     return true;
   }
 

@@ -2,7 +2,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { mkdir, readFile, rm } from "node:fs/promises";
 import { join, sep } from "node:path";
 import { tmpdir } from "node:os";
-import { createTelegramTransport, __resetRichMessagesForTests } from "../telegram-api.ts";
+import { createTelegramTransport, heldBackBy, __resetRichMessagesForTests } from "../telegram-api.ts";
 import type { TelegramConfig } from "../types.ts";
 import { __drainAndListFiles, __resetSinkForTests, initLogger } from "../logger.ts";
 
@@ -113,6 +113,19 @@ describe("createTelegramTransport — network-failure suppression & logging", ()
 
     expect(stub).toHaveBeenCalledTimes(2);
     expect(bodies.every((body) => body.parse_mode === "HTML")).toBe(true);
+  });
+
+  it.each([
+    ["the network is down", () => { throw new TypeError("fetch failed"); }, "网络中断"],
+    ["the rate limit lasts", () => Response.json({ ok: false, error_code: 429, description: "Too Many Requests: retry after 0", parameters: { retry_after: 0 } }, { status: 429 }), "Telegram 限流"],
+    ["Telegram's server fails", () => Response.json({ ok: false, error_code: 502, description: "Bad Gateway" }, { status: 502 }), "Telegram 故障"],
+    ["a server in front of it fails, with a web page", () => new Response("<html>504 Gateway Time-out</html>", { status: 504 }), "Telegram 故障"],
+    ["Telegram refuses the message", () => Response.json({ ok: false, error_code: 400, description: "Bad Request: chat not found" }, { status: 400 }), undefined],
+  ])("says what holds a message back when %s", async (_when, answer, why) => {
+    globalThis.fetch = vi.fn(async () => answer()) as unknown as FetchImpl;
+    const error = await makeTransport().transport.sendText(1, "hi").then(() => undefined, (e: unknown) => e);
+    expect(error).toBeInstanceOf(Error);
+    expect(heldBackBy(error)).toBe(why);
   });
 
   it("stops a multi-chunk send when the active-instance generation changes", async () => {

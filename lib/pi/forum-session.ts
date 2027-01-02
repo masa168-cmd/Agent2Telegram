@@ -10,7 +10,7 @@ export { canonicalCwd, forumBotId, forumTopicName } from "../core/forum-binding.
 /** What the gateway hands this session: an update of its topic, under the target it was routed for. */
 export type ForumDelivery = { target: ForumTarget; update: TelegramUpdate };
 
-type Client = Pick<GatewayClient, "start" | "stop" | "rememberButton" | "listSessions">;
+type Client = Pick<GatewayClient, "start" | "stop" | "rememberButton" | "giveAnswer" | "isHolding" | "listSessions">;
 
 type SessionDeps = {
   pi: Pick<ExtensionAPI, "appendEntry">;
@@ -131,6 +131,10 @@ export class ForumSession {
     if (this.messageIds.size > 4096) this.messageIds.delete(this.messageIds.values().next().value!);
     if (buttons) this.client?.rememberButton(id);
   }
+
+  /** A final answer Telegram cannot take now, for the gateway to send later; `isHolding`: some still wait there. */
+  giveAnswer(markdown: string): void { this.client?.giveAnswer(markdown); }
+  get isHolding(): boolean { return this.client?.isHolding ?? false; }
 
   /** The online sessions of this Bot, from the gateway. */
   listSessions(): Promise<GatewaySession[]> {

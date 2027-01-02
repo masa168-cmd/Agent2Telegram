@@ -185,7 +185,9 @@ export class CodexBridge {
   async scan(): Promise<void> {
     const rpc = this.rpc;
     if (!rpc) return;
-    const loaded = new Set((await rpc.call<{ data: string[] }>("thread/loaded/list", {})).data);
+    // Of several in one directory, the one whose answers went to its topic last comes first and keeps it.
+    const at = (id: string) => this.posted.get(id)?.at ?? 0;
+    const loaded = new Set((await rpc.call<{ data: string[] }>("thread/loaded/list", {})).data.sort((a, b) => at(b) - at(a)));
     for (const id of [...this.threads.keys()]) if (!loaded.has(id)) this.forget(id);
     for (const id of [...this.ignored]) if (!loaded.has(id)) this.ignored.delete(id);
     for (const id of loaded) {

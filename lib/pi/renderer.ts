@@ -5,6 +5,7 @@ import { join } from "node:path";
 import { escapeHtml } from "../core/html.ts";
 import { markdownToTelegramHtml } from "../core/markdown.ts";
 import { richMarkdownForTables } from "../core/rich-message.ts";
+import { heldBackBy } from "../core/telegram-api.ts";
 import type { TelegramConfig, TelegramRenderLevel, TelegramTransport, TelegramTurn } from "../core/types.ts";
 import type { SecretStore } from "./tui/secrets.ts";
 import { RENDER_LEVELS } from "../core/types.ts";
@@ -229,6 +230,8 @@ export function registerTelegramRenderer(
     getSession?: () => { isStreaming: boolean; extensionRunner: { createCommandContext(): unknown } } | undefined;
     /** Shared secret store, so assistant replies are redacted too (§4.7.4). */
     secrets?: SecretStore;
+    /** The gateway: sends a final answer later that Telegram cannot take now. `isHolding`: some still wait there. */
+    outbox?: { readonly isHolding: boolean; giveAnswer(markdown: string): void };
   },
 ): void {
   const toolArgs = new Map<string, unknown>();
@@ -484,7 +487,16 @@ export function registerTelegramRenderer(
       // server without Rich Message support — keep the HTML path untouched.
       const richMarkdown = richMarkdownForTables(body);
       const html = markdownToTelegramHtml(body);
-      await sendToTurn(html, { final: true, richMarkdown });
+      let isLater = deps.outbox?.isHolding === true; // behind those, to keep the topic's order
+      if (!isLater) await sendToTurn(html, { final: true, richMarkdown }).catch(err => {
+        if (!deps.outbox || !heldBackBy(err)) throw err;
+        renderLog.info("the gateway sends this answer later", { err });
+        isLater = true;
+      });
+      if (isLater) {
+        deps.outbox!.giveAnswer(rawBody);
+        codeFiles.length = 0; // in there
+      }
     }
 
     const turn = deps.getActiveTurn();

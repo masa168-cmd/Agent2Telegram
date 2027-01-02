@@ -217,8 +217,8 @@ async function serveAgent(spec: AgentSpec, stopping: () => boolean, onStop: Arra
         } else if (req.url === "/notice") await gateway.notice(connId, str(body.text));
         else if (req.url === "/prompt") {
           const labels = Array.isArray(body.labels) ? body.labels.filter((l): l is string => typeof l === "string") : [];
-          reply = { shown: await gateway.openPrompt(connId, str(body.id), str(body.title), str(body.body), labels,
-            str(body.textLabel) || undefined) };
+          reply = await gateway.openPrompt(connId, str(body.id), str(body.title), str(body.body), labels,
+            str(body.textLabel) || undefined, num(body.messageId));
         } else if (req.url === "/wait") reply = await gateway.wait(str(body.id), POLL_HOLD_MS);
         else if (req.url === "/resolve") gateway.resolveElsewhere(str(body.id));
         else if (req.url === "/restart-prepare") reply = { ok: await gateway.prepareRestart(connId, str(body.sessionId)) };

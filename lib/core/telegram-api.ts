@@ -23,13 +23,35 @@ type TelegramApiResponse = {
 export class TelegramApiRequestError extends Error {
   readonly retryAfterMs?: number;
 
-  constructor(message: string, retryAfterSeconds?: number) {
+  /** `status`: the HTTP status of the answer. */
+  constructor(message: string, retryAfterSeconds?: number, readonly status?: number) {
     super(message);
     this.name = "TelegramApiRequestError";
     this.retryAfterMs = typeof retryAfterSeconds === "number" && retryAfterSeconds >= 0
       ? retryAfterSeconds * 1_000
       : undefined;
   }
+}
+
+/** The request never reached Telegram (no answer at all), as opposed to Telegram refusing it. */
+export function isNetworkFailure(error: unknown): boolean {
+  const text = error instanceof Error ? error.message : String(error);
+  // telegramApi wraps raw fetch failures as "Telegram API request failed: <cause>"; sendDocument/sendPhoto
+  // wrap as "Telegram sendX failed: <cause>", and direct Node fetch errors surface with these signatures.
+  return text.startsWith("Telegram API request failed")
+    || /\bfetch failed\b|ECONNRESET|ECONNREFUSED|ETIMEDOUT|ENOTFOUND|EAI_AGAIN|UND_ERR|socket hang up|network(?:\s|_)?error/i.test(text);
+}
+
+/** Telegram's servers failed (5xx), or one in front of them. */
+export function isServerFailure(error: unknown): boolean {
+  return error instanceof TelegramApiRequestError && (error.status ?? 0) >= 500;
+}
+
+/** What holds a message back for now, so that it can go through later; undefined when Telegram refused the message itself. */
+export function heldBackBy(error: unknown): string | undefined {
+  if (isNetworkFailure(error)) return "网络中断";
+  if (error instanceof TelegramApiRequestError && error.retryAfterMs !== undefined) return "Telegram 限流";
+  return isServerFailure(error) ? "Telegram 故障" : undefined;
 }
 
 const TELEGRAM_CALLBACK_LIMIT = 64;
@@ -83,9 +105,12 @@ export async function telegramApi<T>(
   } catch (error) {
     throw new Error(`Telegram API request failed: ${error instanceof Error ? error.message : String(error)}`);
   }
-  const json = (await response.json()) as TelegramApiResponse & { result: T };
+  const json = await response.json().catch(error => {
+    if (response.status < 500) throw error;
+    return { ok: false, description: `HTTP ${response.status}` }; // a failing server's web page
+  }) as TelegramApiResponse & { result: T };
   if (!json.ok) {
-    throw new TelegramApiRequestError(json.description ?? `${method} failed`, json.parameters?.retry_after);
+    throw new TelegramApiRequestError(json.description ?? `${method} failed`, json.parameters?.retry_after, response.status);
   }
   return json.result;
 }
@@ -241,15 +266,8 @@ export function createTelegramTransport(
    *  plain-text fallback retry will fail identically, so callers should skip
    *  it and let existing `.catch(swallow(...))` / status-line reporting
    *  surface the outage instead of pointlessly retrying (and logging). */
-  const isNetworkError = (err: unknown): boolean => {
-    if (err instanceof TelegramSendSuppressedError) return true;
-    const msg = err instanceof Error ? err.message : String(err);
-    // telegramApi wraps raw fetch failures as "Telegram API request failed: <cause>".
-    if (msg.startsWith("Telegram API request failed")) return true;
-    // sendDocument/sendPhoto wrap as "Telegram sendX failed: <cause>"; direct
-    // Node fetch errors also surface with these signatures.
-    return /\bfetch failed\b|ECONNRESET|ECONNREFUSED|ETIMEDOUT|ENOTFOUND|EAI_AGAIN|UND_ERR|socket hang up|network(?:\s|_)?error/i.test(msg);
-  };
+  const isNetworkError = (err: unknown): boolean =>
+    err instanceof TelegramSendSuppressedError || isNetworkFailure(err);
 
   /** Log why an HTML-format send failed before falling back to plain text.
    *  Without this the renderer's failures were completely silent — a single

@@ -84,6 +84,91 @@ describe("Pi's gateway client", () => {
   });
 });
 
+describe("Pi's gateway client and answers Telegram cannot take now", () => {
+  afterEach(() => { vi.useRealTimers(); });
+
+  /** A connected client and its gateway, which the test stops and starts. */
+  async function connected() {
+    vi.useFakeTimers();
+    const gateway = { isDown: false, isKnown: false, refusal: undefined as string | undefined, isHolding: false,
+      taken: [] as Array<{ answer: string; ageMs: number }> };
+    let endPoll: ((reply: undefined) => void) | undefined;
+    const client = new GatewayClient({
+      socketPath: "/x.sock", connId: "c1", onUpdate: async () => undefined, onState: () => undefined,
+      post: async (path, body) => {
+        if (gateway.isDown) return undefined;
+        if (path === "/open") {
+          gateway.isKnown = gateway.refusal === undefined;
+          return gateway.isKnown ? { ok: true, threadId: 11 } : { ok: false, reason: gateway.refusal };
+        }
+        if (!gateway.isKnown) return { unknown: true };
+        if (path === "/poll") return new Promise(done => { endPoll = done; });
+        gateway.taken.push(body as { answer: string; ageMs: number });
+        return gateway.isHolding ? { held: true } : {};
+      },
+    });
+    const pass = (ms = 0) => vi.advanceTimersByTimeAsync(ms);
+    client.start({ cwd: "/w", pid: 1 });
+    await pass();
+    return { client, gateway, pass, texts: () => gateway.taken.map(taken => taken.answer),
+      stopGateway: async () => { gateway.isDown = true; gateway.isKnown = false; endPoll?.(undefined); await pass(); },
+      startGateway: async () => { gateway.isDown = false; await pass(3_000); } };
+  }
+
+  it("hands them over in order, and knows while one of them waits", async () => {
+    const t = await connected();
+    expect(t.client.isHolding).toBe(false);
+    t.gateway.isHolding = true;
+    t.client.giveAnswer("one");
+    expect(t.client.isHolding).toBe(true); // on its way
+    await t.pass();
+    expect(t.client.isHolding).toBe(true); // the gateway could not send it either
+    t.gateway.isHolding = false;
+    t.client.giveAnswer("two");
+    t.client.giveAnswer("three");
+    await t.pass();
+    expect(t.texts()).toEqual(["one", "two", "three"]);
+    expect(t.client.isHolding).toBe(false);
+  });
+
+  it("keeps the last 10 while the gateway is away as well, and says how old they are", async () => {
+    const t = await connected();
+    await t.stopGateway();
+    for (let i = 0; i < 12; i++) t.client.giveAnswer(`n${i}`);
+    await t.pass(60_000);
+    expect(t.texts()).toEqual([]);
+    expect(t.client.isHolding).toBe(true);
+    await t.startGateway();
+    expect(t.texts()).toEqual(Array.from({ length: 10 }, (_, i) => `n${i + 2}`));
+    expect(t.gateway.taken[0]!.ageMs).toBeGreaterThanOrEqual(60_000);
+    expect(t.client.isHolding).toBe(false);
+  });
+
+  it("brings them again when the gateway restarted and does not know this session yet", async () => {
+    const t = await connected();
+    t.gateway.isKnown = false;
+    t.client.giveAnswer("one");
+    await t.pass();
+    expect(t.texts()).toEqual([]);
+    await t.stopGateway();
+    await t.startGateway();
+    expect(t.texts()).toEqual(["one"]);
+  });
+
+  it("forgets them when the gateway refuses this session: what comes next is not for Telegram", async () => {
+    const t = await connected();
+    await t.stopGateway();
+    t.client.giveAnswer("old");
+    t.gateway.refusal = "此目录未开启 Telegram";
+    await t.startGateway();
+    expect(t.client.isHolding).toBe(false);
+    t.gateway.refusal = undefined;
+    await t.pass(10_000);
+    expect(t.gateway.isKnown).toBe(true);
+    expect(t.texts()).toEqual([]);
+  });
+});
+
 describe("Pi's gateway client while Pi replaces the session", () => {
   afterEach(() => { vi.useRealTimers(); });
 

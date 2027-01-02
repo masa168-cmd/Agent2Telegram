@@ -18,6 +18,7 @@ type GatewayEvent =
   | { type: 'log'; text: string }
 
 type PendingResult = { answer: string } | { cancelled: true } | { pending: true }
+type PromptReply = { shown?: boolean; messageId?: number; held?: boolean }
 type OpenResult = { ok: true; threadId?: number; notices?: string[] } | { ok: false; reason: string; quiet?: true }
 
 const ALLOW = '✅ 允许'
@@ -55,10 +56,15 @@ const unsent: Answer[] = []
 const UNSENT_LIMIT = 10
 /**
  * Hands them over. Set from when the gateway accepts this session until it refuses it (directory not enabled):
- * only then are its answers for Telegram, also those finished while the gateway is away.
+ * only then are its answers and questions for Telegram, also those that come up while the gateway is away.
  */
 let handOver: (() => Promise<void>) | undefined
 let handingOver = false
+/**
+ * The permission dialogs that are shown in the topic, and the agent of each. Claude Code need not abort their hooks when the
+ * terminal answers (2.1.358 does not), but no dialog outlasts the turn of its agent.
+ */
+const dialogs = new Set<{ agentId: string | undefined; over: () => void }>()
 /** Telegram's messages that Claude Code has not been given yet. Oldest first. */
 const waiting: string[] = []
 let promptChain: Promise<unknown> = Promise.resolve()
@@ -103,28 +109,34 @@ async function call($: EngineInterface, path: string, body: Record<string, unkno
  * Show a question with buttons in the topic and wait for the tap. Resolves
  * undefined when there is no topic, when `signal` aborts (the terminal answered
  * the dialog), or when `elsewhere` settles first; the buttons are taken back then.
+ * While the gateway or Telegram is away this waits for them: a question that is in the
+ * topic stays there, and the next gateway goes on with that message.
  */
 async function askTelegram(
   $: EngineInterface, signal: AbortSignal, title: string, body: string, labels: string[],
   elsewhere?: Promise<unknown>, textLabel?: string,
 ): Promise<string | undefined> {
-  if (!connected) return undefined
   const id = newId()
-  const shown = await call($, '/prompt', { id, title, body, labels, textLabel }) as { shown?: boolean } | undefined
-  if (!shown?.shown) return undefined
   const stop = new Promise<'stop'>(resolve => {
     if (signal.aborted) resolve('stop')
     else signal.addEventListener('abort', () => resolve('stop'), { once: true })
     elsewhere?.then(() => resolve('stop'), () => resolve('stop'))
   })
-  while (true) {
-    const result = await Promise.race([call($, '/wait', { id }) as Promise<PendingResult | undefined>, stop])
-    if (result === 'stop' || result === undefined) {
+  let messageId: number | undefined
+  while (handOver) {
+    const reply = connected ? await call($, '/prompt', { id, title, body, labels, textLabel, messageId }) as PromptReply | undefined : undefined
+    if (reply && !reply.shown && !reply.held) return undefined
+    messageId ??= reply?.messageId
+    let result: PendingResult | 'stop' | undefined = reply?.shown ? { pending: true } : undefined
+    while (typeof result === 'object' && 'pending' in result) {
+      result = await Promise.race([call($, '/wait', { id }) as Promise<PendingResult | undefined>, stop])
+    }
+    if (typeof result === 'object') return 'answer' in result ? result.answer : undefined
+    // The gateway is away, or cannot reach Telegram.
+    if (result === 'stop' || await Promise.race([later($, 1_000), stop]) === 'stop') {
       void call($, '/resolve', { id })
       return undefined
     }
-    if ('answer' in result) return result.answer
-    if ('cancelled' in result) return undefined
   }
 }
 
@@ -496,6 +508,7 @@ export const register: Register = (on) => {
 
   on('turn.complete', async ($, e, next) => {
     const result = await next(e)
+    for (const dialog of dialogs) if (dialog.agentId === e.agentId) dialog.over()
     if (e.agentId !== undefined) return result
     // A turn an API error ended has no answer: Telegram gets what the terminal shows.
     const failure = e.reason === 'error' ? `⚠️ ${apiFailure ?? '本回合因 API 错误中断，详情见终端。'}` : undefined
@@ -528,12 +541,15 @@ export const register: Register = (on) => {
   }).catch(($, e, next) => next(e)) // on failure, the terminal asks as usual
 
   // Permission dialog: the terminal dialog stays up while Telegram is asked too.
-  // A Telegram tap answers it (the dialog closes); a terminal answer aborts this
-  // hook, and the Telegram buttons are taken back.
+  // A Telegram tap answers it (the dialog closes). After a terminal answer the Telegram
+  // buttons are taken back: at once if that aborts this hook, else when the turn is over.
   on('classic.PermissionRequest', async ($, e, next) => {
-    if (!connected || PERSON_TOOLS.has(e.tool_name)) return next(e)
+    if (!handOver || PERSON_TOOLS.has(e.tool_name)) return next(e)
+    const dialog = { agentId: e.agent_id, over: () => {} }
+    const turnOver = new Promise<void>(done => { dialog.over = done })
+    dialogs.add(dialog)
     const answer = await askTelegram($, next.signal, `Claude 请求使用 ${e.tool_name}${describeCall(e.tool_input)}`,
-      describeInput(e.tool_name, e.tool_input), [ALLOW, DENY])
+      describeInput(e.tool_name, e.tool_input), [ALLOW, DENY], turnOver).finally(() => { dialogs.delete(dialog) })
     if (answer === ALLOW) return { decision: { behavior: 'allow' } }
     if (answer === DENY) return { decision: { behavior: 'deny', message: '用户在 Telegram 中拒绝了这次操作。' } }
     return next(e)
@@ -549,7 +565,7 @@ export const register: Register = (on) => {
       const kind = (q as { kind?: string }).kind
       return !q.multiSelect && (kind === undefined || kind === 'choice') && q.options?.length > 0
     })
-    if (!connected || !relayable) return next(e)
+    if (!handOver || !relayable) return next(e)
     const engine = next(e)
     const answers: Record<string, string> = {}
     for (const [index, q] of questions.entries()) {

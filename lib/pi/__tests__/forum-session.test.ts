@@ -9,7 +9,7 @@ import { ForumSession, forumBotId, forumTopicName, type ForumDelivery } from "..
 const TOKEN = "123456:fake";
 const CHAT = -1001234567890;
 
-type Fake = { deps: GatewayClientDeps; open?: GatewayOpen; stopped: boolean; replaced?: boolean; buttons: number[] };
+type Fake = { deps: GatewayClientDeps; open?: GatewayOpen; stopped: boolean; replaced?: boolean; buttons: number[]; answers: string[] };
 
 function setup(initial: TelegramConfig = { botToken: TOKEN, forumChatId: CHAT, allowedUserId: 7 }) {
   let config: TelegramConfig = { ...initial };
@@ -23,12 +23,14 @@ function setup(initial: TelegramConfig = { botToken: TOKEN, forumChatId: CHAT, a
     onChange, onError: vi.fn(),
     onUpdate: async delivery => { delivered.push(delivery); expect(forum.hasRemoteOperation).toBe(true); },
     createClient: deps => {
-      const fake: Fake = { deps, stopped: false, buttons: [] };
+      const fake: Fake = { deps, stopped: false, buttons: [], answers: [] };
       clients.push(fake);
       return {
         start: (open: GatewayOpen) => { fake.open = open; },
         stop: async (replaced?: boolean) => { fake.stopped = true; fake.replaced = replaced; },
         rememberButton: (id: number) => { fake.buttons.push(id); },
+        giveAnswer: (text: string) => { fake.answers.push(text); },
+        get isHolding() { return fake.answers.length > 0; },
         listSessions: async () => [],
       };
     },

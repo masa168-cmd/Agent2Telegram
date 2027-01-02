@@ -52,6 +52,7 @@ npm-debug.log*
 *.tgz
 *.d.ts
 !lib/host-modules.d.ts
+!lib/claude/mod/types/index.d.ts
 
 
 # Review-loop artifacts (pi-subagents)

@@ -7,6 +7,7 @@
 // Permission dialogs and AskUserQuestion are also shown in Telegram: whichever
 // side answers first wins, and the other side's question goes away.
 import type { EngineInterface, Register } from 'claude-code'
+import type { Answer } from '../types'
 
 type GatewayEvent =
   | { type: 'prompt'; text: string }
@@ -50,7 +51,7 @@ let modelTapped = false
 /** What the StopFailure hook said about the API error ending the running turn. */
 let apiFailure: string | undefined
 /** Final answers the gateway has not taken: it was down, or had restarted and did not know the session. Oldest first. */
-const unsent: { answer: string; isAborted: boolean; at: number }[] = []
+const unsent: Answer[] = []
 const UNSENT_LIMIT = 10
 /**
  * Hands them over. Set from when the gateway accepts this session until it refuses it (directory not enabled):
@@ -58,7 +59,17 @@ const UNSENT_LIMIT = 10
  */
 let handOver: (() => Promise<void>) | undefined
 let handingOver = false
+/** Telegram's messages that Claude Code has not been given yet. Oldest first. */
+const waiting: string[] = []
 let promptChain: Promise<unknown> = Promise.resolve()
+/** How many events this session took since the gateway accepted it: after a reload, the gateway brings what never arrived. */
+let taken: number | undefined
+/**
+ * These three once more, where they outlast this module: Claude Code loads it again in a running session
+ * when an upgrade replaces its files. Nothing (null) for a session whose answers are not for Telegram.
+ */
+const HELD = { plugin: 'agent2telegram', key: 'held' } as const
+let restored: Promise<void> | undefined
 let idCounter = 0
 let lastReason: string | undefined
 
@@ -302,14 +313,43 @@ async function pickCommand($: EngineInterface): Promise<void> {
   if (out.text?.trim()) await notice($, out.text.trim())
 }
 
+async function hold($: EngineInterface): Promise<void> {
+  try {
+    await $.state.set(HELD, handOver ? { prompts: [...waiting], answers: [...unsent], taken: taken ?? 0 } : null)
+  } catch { /* unloaded just now */ }
+}
+
+/** Go on where this module was when Claude Code loaded it again. */
+async function restore($: EngineInterface): Promise<void> {
+  const { value: held } = await $.state.get(HELD)
+  if (!held) return
+  handOver = () => giveAnswers($)
+  taken = held.taken
+  unsent.push(...held.answers)
+  for (const text of held.prompts) void submit($, text)
+}
+
+/**
+ * A prompt waits until Claude is idle. They go to Claude Code one at a time, as it would make one turn of all that
+ * wait there; never block /stop behind them. Resolves when the prompt is safe from a reload.
+ */
+function submit($: EngineInterface, text: string): Promise<void> {
+  waiting.push(text)
+  promptChain = promptChain.then(async () => {
+    const started = $.prompt.submit({ text: waiting.shift()!, asUser: true })
+    void hold($) // Claude Code has it from here on, also when this module is loaded again
+    await started
+  }).catch(error => {
+    $.ui.log(`agent2telegram: ${String(error)}`, { to: 'debug' })
+  })
+  return hold($)
+}
+
 async function handle($: EngineInterface, event: GatewayEvent) {
-  if (event.type === 'prompt') {
-    // A prompt waits until Claude is idle; keep order, but never block /stop behind it.
-    const text = event.text
-    promptChain = promptChain.then(() => $.prompt.submit({ text, asUser: true })).catch(error => {
-      $.ui.log(`agent2telegram: ${String(error)}`, { to: 'debug' })
-    })
-  } else if (event.type === 'abort') {
+  taken = (taken ?? 0) + 1
+  if (event.type === 'prompt') return submit($, event.text)
+  await hold($)
+  if (event.type === 'abort') {
     if (runningTurn) await $.turn.abort({ turnId: runningTurn }).catch(() => undefined)
   } else if (event.type === 'command') {
     const name = event.name
@@ -345,13 +385,15 @@ async function handle($: EngineInterface, event: GatewayEvent) {
 
 /** Give the gateway the answers it has not taken, in order; one it does not take waits for the next registration or answer. */
 async function giveAnswers($: EngineInterface): Promise<void> {
+  void hold($)
   if (handingOver) return // that run takes the new ones too
   handingOver = true
   while (connected && unsent.length > 0) { // before, the gateway may have no topic for them yet
     const next = unsent.shift()!
+    void hold($) // it is on its way: after a reload it would come twice
     const reply = await call($, '/turn-complete', { answer: next.answer, isAborted: next.isAborted, ageMs: Date.now() - next.at }) as
       { unknown?: true } | undefined
-    if (reply === undefined || reply.unknown) { unsent.unshift(next); break }
+    if (reply === undefined || reply.unknown) { unsent.unshift(next); void hold($); break }
   }
   handingOver = false
 }
@@ -365,6 +407,7 @@ async function open($: EngineInterface, cwd: string): Promise<boolean> {
     ...(Number.isSafeInteger(pid) && pid > 1 ? { pid } : {}),
     pane: (await $.env.get('TMUX_PANE')) ?? '',
     modDir: $.plugin.root,
+    taken,
   }) as OpenResult | undefined
   const reason = result === undefined ? 'Telegram 网关未运行（a2t status）。' : result.ok ? undefined : result.reason
   if (reason !== undefined) {
@@ -373,9 +416,10 @@ async function open($: EngineInterface, cwd: string): Promise<boolean> {
     if (reason !== lastReason && !quiet) $.ui.log(reason)
     lastReason = reason
     connected = false
-    if (result !== undefined) { // refused
+    if (result !== undefined && handOver) { // refused
       handOver = undefined
       unsent.length = 0
+      void hold($)
     }
     return false
   }
@@ -385,6 +429,7 @@ async function open($: EngineInterface, cwd: string): Promise<boolean> {
   }
   lastReason = undefined
   connected = true
+  taken = 0
   handOver = () => giveAnswers($)
   void handOver()
   return true
@@ -408,18 +453,23 @@ async function serve($: EngineInterface, cwd: string, mine: number) {
 
 export const register: Register = (on) => {
   on('session.start', async ($, e, next) => {
+    // Before anything else: a turn of the running session may complete any moment.
+    restored ??= restore($).catch(error => { $.ui.log(`agent2telegram: ${String(error)}`, { to: 'debug' }) })
     const started = await next(e)
     if (!e.isInteractive) return started
     // Same rule as the gateway: $CLAUDE_TELEGRAM_DIR, else <$AGENT2TELEGRAM_DIR or ~/.agent2telegram>/claude.
     const dataDir = (await $.env.get('CLAUDE_TELEGRAM_DIR'))
       ?? `${(await $.env.get('AGENT2TELEGRAM_DIR')) ?? `${await $.env.get('HOME')}/.agent2telegram`}/claude`
     socketPath = `${dataDir}/gateway.sock`
+    // Not `e.cwd`, which a shell `cd` moves: this runs again when Claude Code reloads the module.
+    const root = await $.session.root()
+    await restored
     // A new conversation in the same process (/resume): register again, so the
     // gateway knows the current session id, with one poll loop at a time.
     generation += 1
     closing = false
     connected = false
-    void serve($, e.cwd, generation)
+    void serve($, root, generation)
     return started
   })
 
@@ -448,6 +498,7 @@ export const register: Register = (on) => {
     // A turn an API error ended has no answer: Telegram gets what the terminal shows.
     const failure = e.reason === 'error' ? `⚠️ ${apiFailure ?? '本回合因 API 错误中断，详情见终端。'}` : undefined
     apiFailure = undefined
+    await restored
     if (!handOver) return result
     unsent.push({ answer: [e.answer.trim(), failure].filter(Boolean).join('\n\n'), isAborted: e.isAborted, at: Date.now() })
     if (unsent.length > UNSENT_LIMIT) unsent.shift()

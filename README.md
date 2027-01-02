@@ -66,6 +66,8 @@ a2t enable codex    # 该目录在终端里运行的 Codex 会话约 5 秒内自
 
 图片和文件：Pi 和 Claude Code 能收（可带说明文字）。Claude Code 收到的图片和文件由网关存到 `~/.agent2telegram/cache/uploads/<目录名>/`（不自动清理；文件名只保留英文字母、数字和 `._-`，原名写在提示里），再把路径连同说明文字交给 Claude 查看；一次发多个（相册）合成一条，最后一个到后约 5 秒交出，收满 10 个立即交出。超过 20 MB 的文件 Telegram 不允许机器人下载，话题里会提示；1 分钟内没下载完（Pi 是 2 分钟）也会提示。Codex 暂不收图片和文件；语音、视频、音频等发给 Claude Code 或 Codex 时，话题里会提示「暂不支持」。
 
+网关重启后，会话约 5 秒自动接回。网关停着时和这几秒里发来的消息会先留着，会话一接回就处理；网关启动 10 秒后还没接回的，话题里才提示「没有在线」。这期间 Claude Code 和 Codex 完成的回复也会送到话题；Pi 完成的暂时只在终端里看得到。
+
 **Claude Code** 话题里的 `/` 菜单：
 
 | 命令 | 作用 |
@@ -86,7 +88,6 @@ a2t enable codex    # 该目录在终端里运行的 Codex 会话约 5 秒内自
 - 终端里来自 Telegram 的消息会标注 “Prompt from the agent2telegram plugin”，Claude 读到的是你的原话。
 - 接入时话题里会提示「Claude Code 会话已接入」及对应目录；同一会话断线重连不重复提示，新会话或网关重启后会再提示一次（`/restart` 只提示「已重启」）。
 - Claude Code 崩溃或被强制结束时，它没收到的消息不会悄悄丢掉：约 10 秒内话题里会说明有几条没处理，请重新发送（卡死约 1 分钟后说明）。已经收到、还在排队等它空闲的消息不计在内。
-- 网关重启后，会话约 5 秒自动接回。这几秒里发来的消息会收到「没有在线」提示，请重新发送；这几秒里完成的回复，接回后会补发到话题。
 
 **Codex**：在 tmux / SSH 终端里运行 `codex`（终端版会连本机共享的 Codex 后台服务，网关从那里接入同一会话）。话题里发的任务和回复，终端里同步显示；终端里直接对话的回合，最终回复也发到话题。Codex 正在工作时再发文字，会插入当前回合（和在终端里边跑边打字一样）。接入时话题里会提示「Codex 会话已接入」及对应目录。`/` 菜单：
 
@@ -123,7 +124,7 @@ a2t enable codex    # 该目录在终端里运行的 Codex 会话约 5 秒内自
   bin/a2t    命令行
   pi/        Pi 的 Bot 配置 tg.json、话题记录、目录绑定、日志、网关 socket
   claude/    Claude Code 的 Bot 配置、话题记录、已开启目录、网关 socket
-  codex/     Codex 的 Bot 配置、话题记录、已开启目录、网关 socket
+  codex/     Codex 的 Bot 配置、话题记录、已开启目录、回复发到哪个回合的记录、网关 socket
   bots/      每个 Bot 归属哪个 Agent（同一个 Bot 不会被两个 Agent 同时使用）
   cache/     Telegram 发来的附件
   backup/    a2t migrate 的备份

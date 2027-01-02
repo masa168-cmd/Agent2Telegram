@@ -10,16 +10,28 @@ type Answer = { answer: string; isAborted: boolean; ageMs: number };
 
 /** One Claude Code session in /work/alpha with the plugin loaded, and the gateway it talks to. */
 async function session() {
-  vi.resetModules();
   const hooks = new Map<string, Hook>();
-  const { register } = await import(/* @vite-ignore */ PLUGIN);
-  register((name: string, ...rest: unknown[]) => { hooks.set(name, rest.at(-1) as Hook); return { catch: () => undefined }; });
+  /** Where the loaded plugin runs: unloaded when Claude Code loads it again. */
+  let home = { isUnloaded: false };
+  const load = async () => {
+    home.isUnloaded = true;
+    home = { isUnloaded: false };
+    vi.resetModules();
+    const { register } = await import(/* @vite-ignore */ PLUGIN);
+    register((name: string, ...rest: unknown[]) => { hooks.set(name, rest.at(-1) as Hook); return { catch: () => undefined }; });
+  };
+  await load();
 
-  const gateway = { isDown: false, isKnown: false, refusal: undefined as string | undefined, openMs: 0, hasTopic: false, replyMs: 0, taken: [] as Answer[], opened: 0 };
+  const gateway = { isDown: false, isKnown: false, refusal: undefined as string | undefined, openMs: 0, hasTopic: false, replyMs: 0, taken: [] as Answer[], opened: [] as string[], counts: [] as unknown[], events: [] as object[] };
+  /** What Claude Code keeps for the plugin (`$.state`), and the prompts it got: the first one runs, the others wait until it is idle. */
+  const state = new Map<string, unknown>();
+  const claude = { got: [] as string[], started: 0, starts: [] as (() => void)[] };
+  let endPoll: (() => void) | undefined;
   let breakPoll: (() => void) | undefined;
-  const answer = async (path: string, body: Answer): Promise<unknown> => {
+  const answer = async (path: string, body: Answer & { cwd: string; taken?: number }): Promise<unknown> => {
     if (path === "/open") {
-      gateway.opened += 1;
+      gateway.opened.push(body.cwd);
+      gateway.counts.push(body.taken);
       gateway.isKnown = gateway.refusal === undefined;
       gateway.hasTopic = false;
       if (gateway.openMs > 0) await new Promise(done => setTimeout(done, gateway.openMs));
@@ -27,7 +39,10 @@ async function session() {
       return gateway.isKnown ? { ok: true, threadId: 77, notices: [] } : { ok: false, reason: gateway.refusal, quiet: true };
     }
     if (!gateway.isKnown) return { unknown: true };
-    if (path === "/poll") await new Promise((_done, fail) => { breakPoll = () => fail(new Error("socket hang up")); });
+    if (path === "/poll") {
+      if (gateway.events.length === 0) await new Promise<void>((done, fail) => { endPoll = done; breakPoll = () => fail(new Error("socket hang up")); });
+      return { events: gateway.events.splice(0) };
+    }
     if (path === "/turn-complete" && gateway.hasTopic) {
       gateway.taken.push(body);
       if (gateway.replyMs > 0) await new Promise(done => setTimeout(done, gateway.replyMs));
@@ -38,19 +53,35 @@ async function session() {
   /** The engine as one hook gets it: once that hook is interrupted, its calls fail. */
   const engine = () => {
     const hook = { isInterrupted: false };
+    const mine = home;
+    /** A call of an unloaded plugin never comes back with a result; Claude Code may have acted on it all the same. */
+    const reach = async <T>(result: T | Promise<T>): Promise<T> => { const value = await result; if (mine.isUnloaded) throw new Error("its environment was unloaded"); return value; };
     const fetch = async (url: string, init: { body: string }) => {
-      if (gateway.isDown) throw new Error("connect ENOENT gateway.sock");
+      if (gateway.isDown || mine.isUnloaded) throw new Error("connect ENOENT gateway.sock");
       const { connId: _connId, ...body } = JSON.parse(init.body);
-      const reply = await answer(new URL(url).pathname, body);
+      const reply = await reach(answer(new URL(url).pathname, body));
       if (hook.isInterrupted) throw new Error("aborted");
       return { ok: true, status: 200, text: JSON.stringify(reply) };
     };
     return { hook, $: {
       http: { fetch },
-      clock: { after: (ms: number, done: () => void) => { setTimeout(done, ms); } },
+      clock: { after: (ms: number, done: () => void) => { setTimeout(() => { if (!mine.isUnloaded) done(); }, ms); } },
+      state: {
+        get: async (ref: { key: string }) => {
+          for (let i = 0; i < 100; i++) await undefined; // slower than all the rest here
+          return reach({ value: structuredClone(state.get(ref.key)) });
+        },
+        set: async (ref: { key: string }, value: unknown) => { if (!mine.isUnloaded) state.set(ref.key, structuredClone(value)); return reach({ isSet: true }); },
+      },
+      prompt: { submit: async ({ text }: { text: string }) => {
+        if (mine.isUnloaded) throw new Error("its environment was unloaded");
+        claude.got.push(text);
+        if (claude.got.length > 1) await new Promise<void>(done => { claude.starts.push(done); });
+        return reach({ text });
+      } },
       process: { run: async () => ({ stdout: "100\n" }) },
       env: { get: async (name: string) => (name === "HOME" ? "/home/me" : undefined) },
-      session: { id: async () => "s1" },
+      session: { id: async () => "s1", root: async () => "/work/alpha" },
       plugin: { root: "/plugin" },
       ui: { log: () => undefined },
     } };
@@ -61,7 +92,20 @@ async function session() {
   };
   const pass = (ms = 0) => vi.advanceTimersByTimeAsync(ms);
   return {
-    gateway, pass,
+    gateway, pass, claude,
+    /** Messages from the topic. */
+    say: async (...texts: string[]) => { gateway.events.push(...texts.map(text => ({ type: "prompt", text }))); endPoll?.(); await pass(); },
+    /** The running turn ends: the next prompt's turn starts. */
+    next: async () => { claude.starts.shift()?.(); await pass(); },
+    /** Claude Code loads the plugin again, as it does in a running session when an upgrade replaces its files. */
+    reload: async (cwd = "/work/alpha", beforeItIsReady = async (): Promise<unknown> => undefined) => {
+      await load();
+      const { done } = fire("session.start", { cwd, isInteractive: true });
+      await beforeItIsReady();
+      await done;
+      await pass();
+    },
+    /** A second one is a /resume. */
     start: async (isInteractive = true) => { await fire("session.start", { cwd: "/work/alpha", isInteractive }).done; await pass(); },
     /** A turn ends with this answer. Returns its hook, which has answered Claude Code without waiting for Telegram. */
     finish: async (text: string) => {
@@ -84,6 +128,18 @@ describe("Claude Code plugin: its source", () => {
   it.skipIf((check.error as NodeJS.ErrnoException | undefined)?.code === "ENOENT")("is accepted by the installed Claude Code", () => {
     expect(check.stdout + check.stderr).toContain("register.ts");
     expect(check.status).toBe(0);
+  });
+});
+
+describe("Claude Code plugin: registration", () => {
+  beforeEach(() => { vi.useFakeTimers(); });
+  afterEach(() => { vi.useRealTimers(); });
+
+  it("registers the directory the session was started in, also when it is reloaded after a shell `cd`", async () => {
+    const t = await session();
+    await t.start();
+    await t.reload("/work/alpha/skills");
+    expect(t.gateway.opened).toEqual(["/work/alpha", "/work/alpha"]);
   });
 });
 
@@ -135,7 +191,7 @@ describe("Claude Code plugin: answers and the gateway's restart", () => {
     await t.stopGateway();
     t.gateway.openMs = 3_000;
     await t.startGateway();
-    expect(t.gateway.opened).toBe(2);
+    expect(t.gateway.opened).toHaveLength(2);
     await t.finish("one");
     await t.pass(3_000);
     expect(t.texts()).toEqual(["one"]);
@@ -203,7 +259,86 @@ describe("Claude Code plugin: answers and the gateway's restart", () => {
     await t.start(false);
     await t.finish("printed");
     await t.pass(60_000);
-    expect(t.gateway.opened).toBe(0);
+    expect(t.gateway.opened).toEqual([]);
     expect(t.texts()).toEqual([]);
+  });
+});
+
+describe("Claude Code plugin: when Claude Code loads it again", () => {
+  beforeEach(() => { vi.useFakeTimers(); });
+  afterEach(() => { vi.useRealTimers(); });
+
+  it("gives Claude Code the messages that wait, each once and in order", async () => {
+    const t = await session();
+    await t.start();
+    await t.say("one", "two", "three");
+    await t.say("four");
+    expect(t.claude.got).toEqual(["one", "two"]); // one runs, two is next; Claude Code would make one turn of all that wait
+    t.gateway.events.push({ type: "prompt", text: "five" });
+    await t.reload();
+    await t.start();
+    for (let i = 0; i < 4; i++) await t.next();
+    expect(t.claude.got).toEqual(["one", "two", "three", "four", "five"]);
+    await t.reload();
+    await t.pass(60_000);
+    expect(t.claude.got).toEqual(["one", "two", "three", "four", "five"]);
+  });
+
+  it("tells the gateway how many of its events it has taken since it registered", async () => {
+    const t = await session();
+    await t.start();
+    await t.say("one", "two");
+    t.gateway.events.push({ type: "abort" });
+    await t.say();
+    await t.reload();
+    await t.say("three");
+    await t.reload();
+    await t.reload();
+    expect(t.gateway.counts).toEqual([undefined, 3, 1, 0]);
+  });
+
+  it("hands over the answers the gateway has not taken, and those finished before it is registered again", async () => {
+    const t = await session();
+    await t.start();
+    t.gateway.isKnown = false; // restarted, and the waiting poll has not noticed
+    await t.finish("one");
+    await t.reload();
+    expect(t.texts()).toEqual(["one"]);
+    await t.stopGateway();
+    await t.finish("two");
+    await t.reload(undefined, () => t.finish("three"));
+    await t.startGateway();
+    expect(t.texts()).toEqual(["one", "two", "three"]);
+    expect(t.gateway.taken[1]!.ageMs).toBeGreaterThan(0);
+  });
+
+  it("does not bring an answer again that is on its way", async () => {
+    const t = await session();
+    await t.start();
+    t.gateway.replyMs = 15_000;
+    await t.finish("one");
+    await t.finish("two");
+    await t.reload();
+    expect(t.texts()).toEqual(["one", "two"]);
+    await t.reload();
+    await t.pass(60_000);
+    expect(t.texts()).toEqual(["one", "two"]);
+  });
+
+  it("keeps nothing for a directory that is not enabled any more", async () => {
+    const t = await session();
+    await t.start();
+    await t.finish("for Telegram");
+    await t.stopGateway();
+    await t.finish("private 1");
+    t.gateway.refusal = "not enabled"; // a2t disable claude, while the gateway is down
+    await t.startGateway();
+    await t.stopGateway();
+    await t.reload();
+    await t.finish("private 2");
+    t.gateway.refusal = undefined;
+    await t.startGateway();
+    expect(t.gateway.opened).toHaveLength(3);
+    expect(t.texts()).toEqual(["for Telegram"]);
   });
 });

@@ -5,6 +5,7 @@ import { forumBotId, forumTopicKey, forumTopicName } from "../core/forum-binding
 import { escapeHtml } from "../core/html.ts";
 import { markdownToTelegramHtml } from "../core/markdown.ts";
 import { richMarkdownForTables } from "../core/rich-message.ts";
+import { TelegramApiRequestError } from "../core/telegram-api.ts";
 import type { TelegramConfig, TelegramMessage, TelegramTransport, TelegramUpdate } from "../core/types.ts";
 import { runtimeDir } from "./paths.ts";
 import type { RestartJob } from "./restart-helper.ts";
@@ -42,6 +43,8 @@ export type OpenRequest = {
   modDir?: string;
   /** A topic the session already knew (Pi's per-session record): adopted when the directory has none. */
   legacyThreadId?: number;
+  /** How many events the connection before this one took (Claude Code loaded the plugin again). */
+  taken?: number;
 };
 
 /**
@@ -99,7 +102,12 @@ export type GatewayDeps = {
   albumWaitMs?: number;
   now?: () => number;
   typingIntervalMs?: number;
-  /** How often answers held back by a network failure are tried again (default OUTBOX_RETRY_MS). */
+  /**
+   * After a restart of the gateway its sessions register again by themselves: until this time (ms since the
+   * epoch), a message for the topic of one that is not back yet waits for it. Left out: nothing waits.
+   */
+  sessionsBackBy?: number;
+  /** How often answers that are held back are tried again (default OUTBOX_RETRY_MS). */
   outboxRetryMs?: number;
   log?: (text: string) => void;
 };
@@ -139,6 +147,8 @@ type Session = OpenRequest & {
   waiter?: (events: GatewayEvent[]) => void;
   /** What its last poll was answered with: surely received only once it polls again. */
   handed: GatewayEvent[];
+  /** How many events its polls were answered with in all. */
+  given: number;
   lastSeenAt: number;
   /** When it was replaced, or its poll connection broke without an answer (only for a rich session without a pid). */
   lostAt?: number;
@@ -172,7 +182,7 @@ export const SESSION_STALE_MS = 60_000;
  * (it retries after 3 s). A replaced session waits as long for the next one.
  */
 export const SESSION_LOST_MS = 10_000;
-const RESTART_NEEDS_TMUX_TEXT = "只有在 tmux 里运行 ctg 时才能用 /restart。Claude Code 没有退出。";
+const RESTART_NEEDS_TMUX_TEXT = "只有在 tmux 里运行 claude 时才能用 /restart。Claude Code 没有退出。";
 const PRIVATE_CHAT_TEXT = "请在论坛群里对应目录的话题中和我对话。";
 const NOT_ENABLED_TEXT = "此目录未开启 Telegram（在该目录运行 a2t enable pi、claude 或 codex）。";
 const NO_USER_TEXT = "还没有设置你的 Telegram 用户 ID：在终端运行 a2t setup（pi、claude 或 codex），然后 a2t gateway restart。";
@@ -181,9 +191,10 @@ const NO_USER_TEXT = "还没有设置你的 Telegram 用户 ID：在终端运行
 export const botKey = forumBotId;
 
 /**
- * Final answers that could not reach Telegram because the network was down:
- * kept in memory (a gateway restart drops them), at most this many, oldest
- * dropped first, and tried again every OUTBOX_RETRY_MS until they go through.
+ * Final answers that could not reach Telegram because the network was down or
+ * its rate limit outlasted every try: kept in memory (a gateway restart drops
+ * them), at most this many, oldest dropped first, and tried again every
+ * OUTBOX_RETRY_MS until they go through.
  */
 const OUTBOX_LIMIT = 50;
 const OUTBOX_RETRY_MS = 5_000;
@@ -195,6 +206,12 @@ export function isNetworkFailure(error: unknown): boolean {
   const text = error instanceof Error ? error.message : String(error);
   return text.startsWith("Telegram API request failed")
     || /\bfetch failed\b|ECONNRESET|ECONNREFUSED|ETIMEDOUT|ENOTFOUND|EAI_AGAIN|UND_ERR|socket hang up|network(?:\s|_)?error/i.test(text);
+}
+
+/** What holds a message back for now, so that it can go through later; undefined when Telegram refused the message itself. */
+function heldBackBy(error: unknown): string | undefined {
+  if (isNetworkFailure(error)) return "网络中断";
+  return error instanceof TelegramApiRequestError && error.retryAfterMs !== undefined ? "Telegram 限流" : undefined;
 }
 
 /** Said above an answer that comes late: why, and how old it is. */
@@ -230,8 +247,8 @@ export class BotGateway {
   private readonly restarting = new Set<string>();
   /** The Claude session last announced in each directory's topic: its reconnects stay quiet. */
   private readonly announced = new Map<string, string>();
-  /** Answers held back by a network failure, oldest first. */
-  private readonly outbox: HeldAnswer[] = [];
+  /** Answers held back (`why`: see heldBackBy), oldest first. */
+  private readonly outbox: Array<HeldAnswer & { why: string }> = [];
   private outboxTimer?: ReturnType<typeof setTimeout>;
   private flushing?: Promise<void>;
   /** The last task of each queue (see inTurn). */
@@ -380,13 +397,18 @@ export class BotGateway {
       // The session this one replaces leaves it the topic and what came in meanwhile. So does its own
       // earlier connection from the same process (Claude Code loaded the plugin again).
       if (replaces || (sameClaude && request.pid !== undefined && other.pid === request.pid)) {
+        if (request.taken !== undefined) { // it goes on with those; the rest never reached it
+          const missing = other.given - request.taken;
+          queue.push(...other.handed.slice(other.handed.length - missing));
+          other.handed = [];
+        }
         queue.push(...other.queue.splice(0));
         threadId = other.threadId;
       }
       if (replaces || sameClaude || this.isGone(other)) { this.drop(other); continue; }
       return { ok: false, reason: `此目录已有另一个 ${this.label} 会话接入 Telegram；同一目录只接一个会话。` };
     }
-    const session: Session = { ...request, cwd, threadId, queue, handed: [], lastSeenAt: this.now(),
+    const session: Session = { ...request, cwd, threadId, queue, handed: [], given: 0, lastSeenAt: this.now(),
       messageIds: previous?.messageIds ?? new Set() };
     if (previous) this.drop(previous, false);
     this.sessions.set(request.connId, session);
@@ -435,15 +457,19 @@ export class BotGateway {
     for (const id of messageIds) if (Number.isSafeInteger(id) && id > 0) session.messageIds.add(id);
     while (session.messageIds.size > 256) session.messageIds.delete(session.messageIds.values().next().value!);
     session.waiter?.([]);
-    if (session.queue.length > 0) return Promise.resolve({ events: session.handed = session.queue.splice(0) });
+    const hand = (events: GatewayEvent[]) => {
+      session.handed = events;
+      session.given += events.length;
+      return { events };
+    };
+    if (session.queue.length > 0) return Promise.resolve(hand(session.queue.splice(0)));
     return new Promise(done => {
       const timer = setTimeout(() => finish([]), timeoutMs);
       const finish = (events: GatewayEvent[]) => {
         clearTimeout(timer);
         if (session.waiter === finish) session.waiter = undefined;
         session.lastSeenAt = this.now();
-        session.handed = events;
-        done({ events });
+        done(hand(events));
       };
       session.waiter = finish;
       // The client is gone: what comes in now waits in the queue, for its next poll or for `drop` to report.
@@ -543,6 +569,17 @@ export class BotGateway {
     return [...this.sessions.values()].find(s => s.threadId === threadId);
   }
 
+  /**
+   * The session an update of this topic is for, which may have to register again first. The updates after it
+   * wait too: that keeps their order, and the next gateway gets them all again should this one stop meanwhile.
+   */
+  private async awaitedSession(threadId: number): Promise<Session | undefined> {
+    while (!this.sessionForThread(threadId) && this.now() < (this.deps.sessionsBackBy ?? 0) && await this.topicCwd(threadId)) {
+      await new Promise(done => setTimeout(done, 100));
+    }
+    return this.sessionForThread(threadId);
+  }
+
   // ── Telegram → sessions ─────────────────────────────────────────────────
 
   async handleUpdate(update: TelegramUpdate): Promise<void> {
@@ -568,7 +605,7 @@ export class BotGateway {
     const media = mediaOf(message);
     const text = (message.text ?? message.caption)?.trim() ?? "";
     if (threadId === undefined || (!text && !media)) return;
-    const session = this.sessionForThread(threadId);
+    const session = await this.awaitedSession(threadId);
     if (!session) {
       await this.sayOffline(chatId, threadId);
       return;
@@ -673,7 +710,7 @@ export class BotGateway {
     const from = query?.from ?? update.message?.from;
     if (message.chat.id !== config.forumChatId || from?.id === undefined || from.id !== config.allowedUserId) return true;
     const threadId = message.message_thread_id;
-    const session = threadId !== undefined ? this.sessionForThread(threadId)
+    const session = threadId !== undefined ? await this.awaitedSession(threadId)
       : query ? [...this.sessions.values()].find(s => s.messageIds.has(message.message_id)) : undefined;
     if (!session) {
       const cwd = threadId === undefined ? undefined : await this.topicCwd(threadId);
@@ -761,14 +798,15 @@ export class BotGateway {
     const note = ageMs < 60_000 ? undefined : lateNote("网关中断", ageMs);
     // Answers still waiting go first, so the topic keeps their order.
     if (this.outbox.length > 0) {
-      this.hold(held);
+      this.hold(held, this.outbox.at(-1)!.why);
       await this.flushOutbox();
       return;
     }
     try {
       await this.send(held, note);
     } catch (error) {
-      if (isNetworkFailure(error)) { this.hold(held); return; }
+      const why = heldBackBy(error);
+      if (why) { this.hold(held, why); return; }
       if (!isThreadGone(error)) throw error;
       // The topic was deleted in Telegram: make a new one and send there once.
       await this.forgetTopic(session, held.threadId);
@@ -782,8 +820,8 @@ export class BotGateway {
       note && rich ? `${note}\n\n${rich}` : rich);
   }
 
-  private hold(answer: HeldAnswer): void {
-    this.outbox.push(answer);
+  private hold(answer: HeldAnswer, why: string): void {
+    this.outbox.push({ ...answer, why });
     if (this.outbox.length > OUTBOX_LIMIT) {
       this.outbox.splice(0, this.outbox.length - OUTBOX_LIMIT);
       this.deps.log?.(`outbox full: dropped the oldest held answer`);
@@ -800,10 +838,10 @@ export class BotGateway {
     this.outboxTimer.unref?.();
   }
 
-  /** Answers held back by a network failure (count). */
+  /** Answers held back (count). */
   get heldAnswers(): number { return this.outbox.length; }
 
-  /** Send the held answers in order; stops at the next network failure and tries again later. */
+  /** Send the held answers in order; stops at the next one that is held back again, and tries again later. */
   flushOutbox(): Promise<void> {
     this.flushing ??= this.sendHeld().finally(() => { this.flushing = undefined; this.scheduleFlush(); });
     return this.flushing;
@@ -814,10 +852,10 @@ export class BotGateway {
     while (this.outbox.length > 0) {
       const answer = this.outbox[0]!;
       try {
-        await this.send(answer, lateNote("网络中断", this.now() - answer.at));
+        await this.send(answer, lateNote(answer.why, this.now() - answer.at));
         sent += 1;
       } catch (error) {
-        if (isNetworkFailure(error)) break;
+        if (heldBackBy(error)) break;
         // Telegram refused it (topic deleted, …): it will not go through later either.
         this.deps.log?.(`held answer dropped: ${String(error)}`);
       }

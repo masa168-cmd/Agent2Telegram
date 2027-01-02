@@ -1,9 +1,9 @@
-import { mkdtempSync, rmSync } from "node:fs";
+import { mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { createServer } from "node:http";
 import { createRequire } from "node:module";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { afterEach, describe, expect, it, vi } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { TelegramUpdate } from "../../core/types.ts";
 import { BotGateway } from "../bot-gateway.ts";
 import { CODEX_COMMANDS, CodexBridge, connectCodex, turnAnswer, type CodexRpc } from "../codex.ts";
@@ -16,12 +16,13 @@ afterEach(() => { for (const c of cleanups.splice(0)) c(); });
 
 type Thread = { id: string; cwd: string; parentThreadId?: string | null; ephemeral?: boolean; onDisk?: boolean };
 
-/** A fake app-server: answers requests, lets the test push notifications. */
-function fakeCodex(threads: Thread[]) {
+type FakeTurn = { id: string; status: string; completedAt?: number | null; items: unknown[] };
+
+/** A fake app-server: answers requests, lets the test push notifications. `turns`: each thread's history, oldest first. */
+function fakeCodex(threads: Thread[], turns: Record<string, FakeTurn[]> = {}) {
   const calls: Array<{ method: string; params: Record<string, unknown> }> = [];
   let notify: (method: string, params: Record<string, unknown>) => void = () => undefined;
   let turnSeq = 0;
-  const turns: Record<string, unknown[]> = {};
   const rpc: CodexRpc = {
     call: async <T>(method: string, params: unknown) => {
       const p = params as Record<string, unknown>;
@@ -29,7 +30,11 @@ function fakeCodex(threads: Thread[]) {
       const thread = threads.find(t => t.id === p.threadId);
       if (method === "thread/loaded/list") return { data: threads.map(t => t.id) } as T;
       if (method === "thread/read") return { thread: { ...thread, turns: turns[thread!.id] ?? [] } } as T;
-      if (method === "thread/resume") { if (!thread?.onDisk) throw new Error(`no rollout found for thread id ${thread?.id}`); return {} as T; }
+      if (method === "thread/resume") {
+        if (!thread?.onDisk) throw new Error(`no rollout found for thread id ${thread?.id}`);
+        const limit = (p.initialTurnsPage as { limit: number } | undefined)?.limit;
+        return { initialTurnsPage: limit ? { data: (turns[thread.id] ?? []).slice(-limit).reverse() } : null } as T;
+      }
       if (method === "turn/start") return { turn: { id: `turn${++turnSeq}` } } as T;
       if (method === "account/rateLimits/read") return { rateLimits: { primary: { usedPercent: 12.4, windowDurationMins: 300, resetsAt: null }, secondary: null } } as T;
       return {} as T;
@@ -42,9 +47,11 @@ function fakeCodex(threads: Thread[]) {
     methods: () => calls.map(c => c.method) };
 }
 
-function setup(threads: Thread[], enabled = new Set(["/work/a"])) {
-  const dataDir = mkdtempSync(join(tmpdir(), "codex-gateway-"));
-  cleanups.push(() => rmSync(dataDir, { recursive: true, force: true }));
+function setup(threads: Thread[], enabled = new Set(["/work/a"]), { dataDir = "", turns = {} as Record<string, FakeTurn[]> } = {}) {
+  if (!dataDir) {
+    dataDir = mkdtempSync(join(tmpdir(), "codex-gateway-"));
+    cleanups.push(() => rmSync(dataDir, { recursive: true, force: true }));
+  }
   let nextThread = 900;
   const sent: Array<{ text: string; threadId?: number }> = [];
   let isHeld = false;
@@ -66,15 +73,16 @@ function setup(threads: Thread[], enabled = new Set(["/work/a"])) {
       sendChatAction: vi.fn(async () => undefined), sendButtons: vi.fn() as never, editText: vi.fn(), answerCallbackQuery: vi.fn(),
     },
   });
-  const codex = fakeCodex(threads);
-  const bridge = new CodexBridge({ gateway, connect: async () => codex.rpc, log: () => undefined, pollMs: 20 });
+  const codex = fakeCodex(threads, turns);
+  const postedPath = join(dataDir, "posted.json");
+  const bridge = new CodexBridge({ gateway, connect: async () => codex.rpc, log: () => undefined, pollMs: 20, retryMs: 10, postedPath });
   (bridge as unknown as { rpc: CodexRpc }).rpc = codex.rpc;
   cleanups.push(() => { for (const t of threads) gateway.close(`codex:${t.id}`); });
   const say = (text: string, threadId = 900) => gateway.handleUpdate({ update_id: 1, message: { message_id: 5,
     chat: { id: CHAT, type: "supergroup" }, from: { id: USER }, message_thread_id: threadId, text } } as TelegramUpdate);
   /** From here on Telegram holds every message back (the rate limit). */
   const holdSends = () => { isHeld = true; };
-  return { gateway, bridge, codex, sent, say, enabled, holdSends, texts: () => sent.map(s => s.text) };
+  return { gateway, bridge, codex, sent, say, enabled, holdSends, dataDir, postedPath, texts: () => sent.map(s => s.text) };
 }
 
 async function until(check: () => boolean, ms = 1_000): Promise<void> {
@@ -83,6 +91,11 @@ async function until(check: () => boolean, ms = 1_000): Promise<void> {
     if (Date.now() > end) throw new Error("timed out");
     await new Promise(r => setTimeout(r, 5));
   }
+}
+
+/** A turn as Codex keeps it, which has just ended. */
+function ended(id: string, text: string, status = "completed"): FakeTurn {
+  return { id, status, completedAt: Math.floor(Date.now() / 1000), items: [{ type: "agentMessage", text, phase: "final_answer" }] };
 }
 
 describe("CodexBridge", () => {
@@ -153,11 +166,12 @@ describe("CodexBridge", () => {
     await t.bridge.scan();
     await t.say("只回复 OK");
     await until(() => t.codex.methods().includes("turn/start"));
-    t.codex.turns.t1 = [{ id: "turn1", status: "completed", items: [{ type: "agentMessage", text: "OK", phase: null }] }];
+    t.codex.turns.t1 = [ended("turn1", "OK")];
     thread.onDisk = true;
     await t.bridge.onNotification("thread/status/changed", { threadId: "t1", status: { type: "idle" } });
     expect(t.texts().at(-1)).toBe("OK");
     expect(t.codex.calls.filter(c => c.method === "thread/resume")).toHaveLength(2);
+    expect(t.texts().filter(text => text === "OK")).toHaveLength(1);
   });
 
   it("closes the session when the thread unloads, and follows a2t disable / enable", async () => {
@@ -194,6 +208,174 @@ describe("CodexBridge", () => {
     expect(turnAnswer([{ type: "agentMessage", text: "a", phase: "final_answer" }, { type: "agentMessage", text: "b", phase: "commentary" }])).toBe("a");
     expect(turnAnswer([{ type: "agentMessage", text: "a", phase: null }, { type: "reasoning" }, { type: "agentMessage", text: "b", phase: null }])).toBe("b");
     expect(turnAnswer([])).toBe("");
+  });
+});
+
+describe("CodexBridge and turns that end while the gateway is away", () => {
+  const WELCOME = "Codex 会话已接入。本话题对应目录 /work/a";
+  let clock = 0;
+  beforeEach(() => { clock = 1_800_000_000_500; vi.spyOn(Date, "now").mockImplementation(() => clock); });
+  afterEach(() => { vi.restoreAllMocks(); });
+
+  /** A gateway that has shown thread t1, which had a turn before that, and the gateways that follow it. */
+  async function shown() {
+    const threads: Thread[] = [{ id: "t1", cwd: "/work/a", onDisk: true }];
+    const history = [ended("t0", "from before a2t enable")];
+    /** The thread's next turn ends, by default 10 s after the one before. */
+    const turn = (id: string, text: string, status?: string, seconds = 10) => {
+      clock += seconds * 1_000;
+      history.push(ended(id, text, status));
+      return history.at(-1)!;
+    };
+    clock += 10_000;
+    const first = setup(threads, undefined, { turns: { t1: history } });
+    await first.bridge.scan();
+    const restart = async () => {
+      const t = setup(threads, undefined, { turns: { t1: history }, dataDir: first.dataDir });
+      await t.bridge.scan();
+      await vi.waitFor(() => expect(t.texts()).toContain(WELCOME));
+      await settled();
+      return t;
+    };
+    return { first, history, turn, restart };
+  }
+  const settled = () => new Promise(done => setTimeout(done, 20));
+  const complete = (t: ReturnType<typeof setup>, turn: FakeTurn) => t.bridge.onNotification("turn/completed", { threadId: "t1", turn });
+
+  it("posts them in order once it is back, and each only once", async () => {
+    const { first, turn, restart } = await shown();
+    await complete(first, turn("t1", "while it ran"));
+    expect(first.texts()).toEqual([WELCOME, "while it ran"]);
+    turn("t2", "missed 1");
+    turn("t3", "", "interrupted", 0); // within the same second
+    turn("t4", "missed 2", "completed", 0);
+    expect((await restart()).texts()).toEqual([WELCOME, "missed 1", "（已中断）", "missed 2"]);
+    expect((await restart()).texts()).toEqual([WELCOME]);
+  });
+
+  it("posts the newest 10 at most, and says how late an answer is", async () => {
+    const { turn, restart } = await shown();
+    for (let i = 0; i < 12; i++) turn(`t${i}`, `missed ${i}`);
+    clock += 30_000;
+    const texts = (await restart()).texts();
+    expect(texts).toHaveLength(11);
+    expect(texts[1]).toBe("（网关中断，补发 2 分钟前的回复）\nmissed 2");
+    expect(texts.at(-1)).toBe("missed 11");
+  });
+
+  it("posts a turn once that ends just as the gateway comes back: it is in the history, and announced", async () => {
+    const { turn, restart } = await shown();
+    const last = turn("t1", "missed");
+    const t = await restart();
+    await complete(t, last);
+    expect(t.texts()).toEqual([WELCOME, "missed"]);
+  });
+
+  it("leaves a running turn to its end", async () => {
+    const { history, restart } = await shown();
+    history.push({ ...ended("t1", "so far"), status: "inProgress", completedAt: null });
+    const t = await restart();
+    expect(t.texts()).toEqual([WELCOME]);
+    await complete(t, ended("t1", "all of it"));
+    expect(t.texts()).toEqual([WELCOME, "all of it"]);
+  });
+
+  it("posts no older answer again when the last one was taken back in the terminal", async () => {
+    const { first, history, turn, restart } = await shown();
+    await complete(first, turn("t1", "one"));
+    await complete(first, turn("t2", "two"));
+    history.pop();
+    expect((await restart()).texts()).toEqual([WELCOME]);
+    turn("t3", "instead of two");
+    expect((await restart()).texts()).toEqual([WELCOME, "instead of two"]);
+  });
+
+  it("brings an answer again when the gateway stopped before Telegram had it", async () => {
+    const { first, turn, restart } = await shown();
+    first.holdSends(); // the rate limit
+    void complete(first, turn("t1", "held back"));
+    await settled();
+    expect((await restart()).texts()).toEqual([WELCOME, "held back"]);
+  });
+
+  it("goes on after an answer that Telegram refuses", async () => {
+    const { first, turn, restart } = await shown();
+    vi.spyOn(first.gateway, "turnCompleted").mockRejectedValueOnce(new Error("Bad Request: can't parse entities"));
+    await expect(complete(first, turn("t1", "refused"))).rejects.toThrow("can't parse");
+    expect((await restart()).texts()).toEqual([WELCOME]);
+  });
+
+  it("keeps to itself what ended while the directory was not enabled", async () => {
+    const { first, turn, restart } = await shown();
+    first.enabled.delete("/work/a"); // a2t disable
+    first.gateway.reap();
+    await vi.waitFor(async () => { await first.bridge.scan(); expect(readFileSync(first.postedPath, "utf8")).toBe("{}\n"); });
+    turn("t1", "private");
+    clock += 10_000;
+    first.enabled.add("/work/a");
+    await first.bridge.scan();
+    expect((await restart()).texts()).toEqual([WELCOME]);
+    turn("t2", "for Telegram again");
+    expect((await restart()).texts()).toEqual([WELCOME, "for Telegram again"]);
+  });
+
+  it("posts the first turn of a new thread that was over before its events arrived", async () => {
+    const thread: Thread = { id: "t1", cwd: "/work/a", onDisk: false };
+    const turns: Record<string, FakeTurn[]> = {};
+    const t = setup([thread], undefined, { turns });
+    await t.bridge.scan();
+    Object.assign(thread, { onDisk: true }); // typed in the terminal, and done within the second
+    turns.t1 = [ended("t1", "quick")];
+    await t.bridge.scan();
+    await vi.waitFor(() => expect(t.texts()).toEqual([WELCOME, "quick"]));
+  });
+
+  it("catches up too when only the app-server was away", async () => {
+    const { first, turn } = await shown();
+    const ends: Array<() => void> = [];
+    Object.defineProperty(first.codex.rpc, "closed", { get: () => new Promise<void>(done => { ends.push(done); }) });
+    const end = () => { for (const done of ends.splice(0)) done(); };
+    let isStopping = false;
+    const running = first.bridge.run(() => isStopping);
+    await vi.waitFor(() => expect(ends.length).toBeGreaterThan(0));
+    turn("t1", "missed");
+    end();
+    await vi.waitFor(() => expect(first.texts()).toEqual([WELCOME, WELCOME, "missed"]));
+    isStopping = true;
+    end();
+    await running;
+  });
+
+  it("keeps the place of every thread, up to the latest 100", async () => {
+    const threads: Thread[] = [{ id: "t1", cwd: "/work/a", onDisk: true }, { id: "t2", cwd: "/work/b", onDisk: true }];
+    const both = new Set(["/work/a", "/work/b"]);
+    const turns: Record<string, FakeTurn[]> = { t1: [], t2: [] };
+    const first = setup(threads, both, { turns });
+    writeFileSync(first.postedPath, JSON.stringify(Object.fromEntries(Array.from({ length: 120 }, (_, i) => [`old${i}`, { at: i }]))));
+    await first.bridge.scan();
+    const kept = Object.keys(JSON.parse(readFileSync(first.postedPath, "utf8")));
+    expect(kept).toHaveLength(100);
+    expect(kept.slice(-3)).toEqual(["old119", "t1", "t2"]);
+    clock += 10_000;
+    turns.t1!.push(ended("a1", "missed in a"));
+    turns.t2!.push(ended("b1", "missed in b"));
+    const t = setup(threads, both, { turns, dataDir: first.dataDir });
+    await t.bridge.scan();
+    await vi.waitFor(() => expect(t.sent.filter(m => m.text.startsWith("missed")))
+      .toEqual([{ text: "missed in a", threadId: 900 }, { text: "missed in b", threadId: 901 }]));
+  });
+
+  it("writes down ids and times, not what was said, and starts afresh when that file is broken", async () => {
+    const { first, turn, restart } = await shown();
+    const last = turn("t1", "secret");
+    await complete(first, last);
+    expect(JSON.parse(readFileSync(first.postedPath, "utf8"))).toEqual({ t1: { turnId: "t1", at: last.completedAt! * 1000 } });
+    expect(statSync(first.postedPath).mode & 0o777).toBe(0o600);
+    clock += 10_000;
+    for (const broken of ["", "null", "[1]", '"x"', '{"t1":null}', '{"t1":{"at":"x"}}']) {
+      writeFileSync(first.postedPath, broken);
+      expect((await restart()).texts()).toEqual([WELCOME]);
+    }
   });
 });
 

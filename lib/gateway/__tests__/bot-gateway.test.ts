@@ -2,6 +2,7 @@ import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "nod
 import { homedir, tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
+import { TelegramApiRequestError } from "../../core/telegram-api.ts";
 import type { TelegramConfig, TelegramUpdate } from "../../core/types.ts";
 import { botKey, BotGateway, SESSION_LOST_MS, SESSION_STALE_MS, type GatewayEvent } from "../bot-gateway.ts";
 
@@ -18,7 +19,7 @@ afterEach(() => {
 
 function setup(initial: TelegramConfig = { botToken: TOKEN, forumChatId: CHAT, allowedUserId: USER },
   options: { dataDir?: string; alive?: (pid: number) => boolean; isEnabled?: (cwd: string) => boolean;
-    rich?: boolean; topicsPath?: string;
+    rich?: boolean; topicsPath?: string; sessionsBackBy?: number;
     saveFile?: (cwd: string, fileId: string, fileName: string | undefined, signal: AbortSignal) => Promise<string> } = {}) {
   const dataDir = options.dataDir ?? mkdtempSync(join(tmpdir(), "claude-gateway-"));
   if (!options.dataDir) dirs.push(dataDir);
@@ -60,6 +61,7 @@ function setup(initial: TelegramConfig = { botToken: TOKEN, forumChatId: CHAT, a
     ...(options.rich ? { mode: "rich" as const, agentLabel: "Pi" } : {}),
     ...(options.topicsPath ? { topicsPath: options.topicsPath } : {}),
     ...(options.saveFile ? { saveFile: options.saveFile } : {}),
+    sessionsBackBy: options.sessionsBackBy,
     typingIntervalMs: 1_000,
   });
   return { gateway, dataDir, sent, buttons, logged, api, sendText, sendChatAction, editText, answerCallbackQuery, startRestart,
@@ -435,6 +437,51 @@ describe("BotGateway after a restart, while Telegram checks the recorded topics"
   });
 });
 
+describe("BotGateway in the seconds after a restart, before the sessions have registered again", () => {
+  /** A new gateway over the records of an old one, which knows topic 77 of /work/alpha; sessions are due back within `ms`. */
+  async function restarted(ms: number, rich = false) {
+    const before = setup();
+    await before.gateway.open({ connId: "a", cwd: "/work/alpha" });
+    return setup(undefined, { dataDir: before.dataDir, rich, sessionsBackBy: Date.now() + ms });
+  }
+  const pause = (ms: number) => new Promise(done => setTimeout(done, ms));
+
+  it.each([["Claude Code", false], ["Pi", true]])("keeps a message for %s until its session is back, and hands it over first", async (_agent, rich) => {
+    const t = await restarted(5_000, rich);
+    let isTaken = false;
+    const first = t.gateway.handleUpdate(topicMessage("sent while it was down")).then(() => { isTaken = true; });
+    await pause(250);
+    expect(isTaken).toBe(false); // the cursor stays before it: another restart does not lose it
+    await t.gateway.open({ connId: "b", cwd: "/work/alpha" });
+    await first;
+    await t.gateway.handleUpdate(topicMessage("sent after that"));
+    expect((await events(t.gateway, "b")).map(e => e.type === "update" ? e.update.message?.text : e.type === "prompt" && e.text))
+      .toEqual(["sent while it was down", "sent after that"]);
+    expect(t.sent).toEqual([]);
+  });
+
+  it.each([["Claude Code", false], ["Pi", true]])("says so when no %s session is back in time, and at once from then on", async (_agent, rich) => {
+    const t = await restarted(300, rich);
+    const start = Date.now();
+    await t.gateway.handleUpdate(topicMessage("anyone?"));
+    expect(Date.now() - start).toBeGreaterThanOrEqual(295);
+    await vi.waitFor(() => expect(t.sent).toMatchObject([{ threadId: 77, text: expect.stringContaining("现在没有在线的") }]));
+    const later = Date.now();
+    await t.gateway.handleUpdate(topicMessage("still nobody?"));
+    expect(Date.now() - later).toBeLessThan(100);
+    await vi.waitFor(() => expect(t.sent).toHaveLength(2));
+  });
+
+  it.each([["Claude Code", false], ["Pi", true]])("waits for nothing else (%s): topics it does not know, other users", async (_agent, rich) => {
+    const t = await restarted(5_000, rich);
+    const start = Date.now();
+    await t.gateway.handleUpdate(topicMessage("not a directory's topic", 999));
+    await t.gateway.handleUpdate(topicMessage("a stranger", 77, 999));
+    expect(Date.now() - start).toBeLessThan(1_000);
+    expect(t.sent).toEqual([]);
+  });
+});
+
 describe("BotGateway media (thin)", () => {
   it("saves the largest photo and prompts with the caption and its path", async () => {
     const saveFile = vi.fn(async (_cwd: string, fileId: string) => `/cache/uploads/alpha/${fileId}.jpg`);
@@ -673,7 +720,7 @@ describe("BotGateway commands", () => {
     await t.gateway.open({ connId: "a", cwd: "/work/alpha", pid: 100 });
     await t.gateway.handleUpdate(topicMessage("/restart"));
     expect(await events(t.gateway, "a")).toEqual([]);
-    expect(t.sent.at(-1)?.text).toContain("tmux");
+    expect(t.sent.at(-1)?.text).toBe("只有在 tmux 里运行 claude 时才能用 /restart。Claude Code 没有退出。");
 
     await t.gateway.open({ connId: "b", cwd: "/work/beta", pid: 200, pane: "%3", modDir: "/m", claudeSessionId: "s9" });
     await t.gateway.handleUpdate(topicMessage("/restart", 78));
@@ -846,10 +893,27 @@ describe("BotGateway answers", () => {
     expect(t.sent[2]).toEqual({ chatId: CHAT, text: "third", threadId: 77 });
   });
 
+  it("holds answers Telegram's rate limit kept back to the last try, too, for as long as it lasts", async () => {
+    vi.useFakeTimers();
+    const t = setup();
+    await t.gateway.open({ connId: "a", cwd: "/work/alpha" });
+    const limit = new TelegramApiRequestError("Too Many Requests: retry after 30", 30);
+    t.sendText.mockRejectedValueOnce(limit).mockRejectedValueOnce(limit).mockRejectedValueOnce(limit);
+    await t.gateway.turnCompleted("a", "first", false);
+    await t.gateway.turnCompleted("a", "second", false); // tries the first one again
+    await vi.advanceTimersByTimeAsync(5_000);
+    expect(t.sent).toEqual([]);
+    expect(t.gateway.heldAnswers).toBe(2);
+    await vi.advanceTimersByTimeAsync(5_000);
+    expect(t.sent.map(m => m.text)).toEqual(["（Telegram 限流，补发不到 1 分钟前的回复）\nfirst",
+      "（Telegram 限流，补发不到 1 分钟前的回复）\nsecond"]);
+    expect(t.gateway.heldAnswers).toBe(0);
+  });
+
   it("still fails an answer Telegram refuses, without holding it", async () => {
     const t = setup();
     await t.gateway.open({ connId: "a", cwd: "/work/alpha" });
-    t.sendText.mockRejectedValueOnce(new Error("Bad Request: can't parse entities"));
+    t.sendText.mockRejectedValueOnce(new TelegramApiRequestError("Bad Request: can't parse entities"));
     await expect(t.gateway.turnCompleted("a", "hello", false)).rejects.toThrow(/parse entities/);
     expect(t.gateway.heldAnswers).toBe(0);
   });
@@ -1264,8 +1328,8 @@ describe("BotGateway when Claude Code is gone without a goodbye (thin)", () => {
     vi.useFakeTimers();
     const live = new Set([100, 200]);
     const t = setup(undefined, { alive: pid => live.has(pid), saveFile: async (_cwd, id) => `/cache/${id}.jpg`, ...options });
-    const open = (connId: string, pid = 100, claudeSessionId = "s1") => t.gateway.open({ connId, cwd: "/work/alpha",
-      ...(options.noPid ? {} : { pid }), pane: "%3", modDir: "/m", claudeSessionId });
+    const open = (connId: string, pid = 100, claudeSessionId = "s1", taken?: number) => t.gateway.open({ connId, cwd: "/work/alpha",
+      ...(options.noPid ? {} : { pid }), pane: "%3", modDir: "/m", claudeSessionId, taken });
     const poll = (connId = "a") => {
       const connection = new AbortController();
       return { reply: t.gateway.poll(connId, 20_000, [], connection.signal), breaks: () => connection.abort() };
@@ -1332,6 +1396,23 @@ describe("BotGateway when Claude Code is gone without a goodbye (thin)", () => {
     expect(await t.poll("b").reply).toEqual({ events: [
       { type: "prompt", text: "before" }, { type: "prompt", text: "while the topic is checked" }] });
     expect(t.texts()).toEqual([]);
+  });
+
+  it.each([
+    ["what it has not taken of the messages just handed out", 3, ["three", "four"], []],
+    ["nothing again when it has taken them all", 5, [], []],
+    ["nothing again when it cannot tell (an older plugin), and says so", undefined, [], [unhandled(3)]],
+  ])("gives a reloaded plugin %s", async (_what, taken, missing, said) => {
+    const t = await connected(); // its first event was the "topic created" log
+    for (const texts of [["one"], ["two", "three", "four"]]) {
+      for (const text of texts) await t.gateway.handleUpdate(topicMessage(text));
+      expect(await t.poll().reply).toEqual({ events: texts.map(text => ({ type: "prompt", text })) });
+    }
+    await t.open("b", 100, "s1", taken);
+    await t.open("c", 100, "s1", taken); // reloaded once more before it asked for anything
+    await t.gateway.handleUpdate(topicMessage("five"));
+    expect(await t.poll("c").reply).toEqual({ events: [...missing, "five"].map(text => ({ type: "prompt", text })) });
+    expect(t.texts()).toEqual(said);
   });
 
   it("keeps the topic while the same connection registers again (/clear, a failed poll)", async () => {

@@ -3,9 +3,10 @@
 // the loaded threads of enabled directories, and drives each one through the
 // thin-mode BotGateway like a Claude Code session. Nothing is installed into
 // Codex. Protocol: JSON-RPC over a WebSocket on the daemon's Unix socket.
+import { mkdirSync, readFileSync, renameSync, writeFileSync } from "node:fs";
 import { createRequire } from "node:module";
 import { homedir } from "node:os";
-import { join } from "node:path";
+import { dirname, join } from "node:path";
 import type { BotGateway, GatewayEvent, MenuCommand } from "./bot-gateway.ts";
 
 /** Codex's "/" menu: what maps onto app-server requests. */
@@ -84,7 +85,15 @@ export async function connectCodex(socketPath = codexSocketPath(), timeoutMs = 1
 
 type CodexThread = { id: string; cwd: string; ephemeral?: boolean; parentThreadId?: string | null };
 type ThreadItem = { type: string; text?: string; phase?: string | null };
-type Turn = { id: string; status: string; items?: ThreadItem[]; error?: { message?: string } | null };
+/** `completedAt`: in seconds. */
+type Turn = { id: string; status: string; items?: ThreadItem[]; completedAt?: number | null; error?: { message?: string } | null };
+/** Up to where a thread's answers went to Telegram: its last posted turn and when that ended, or when it was attached (ms, in full seconds). */
+type Posted = { turnId?: string; at: number };
+
+/** So many answers are caught up at most (Claude Code's plugin keeps as many). */
+const MISSED_LIMIT = 10;
+/** So many threads are remembered in `postedPath`. */
+const POSTED_LIMIT = 100;
 
 type Tracked = {
   connId: string;
@@ -103,6 +112,8 @@ export type CodexBridgeDeps = {
   gateway: Pick<BotGateway, "open" | "poll" | "close" | "turnStarted" | "turnCompleted" | "notice">;
   connect: () => Promise<CodexRpc>;
   log: (text: string) => void;
+  /** Keeps up to where each thread's answers were posted, so that the next gateway can post those that ended in between. */
+  postedPath?: string;
   scanMs?: number;
   retryMs?: number;
   pollMs?: number;
@@ -119,8 +130,26 @@ export class CodexBridge {
   /** Threads that are not ours to show (helpers, subagents), so they are read once. */
   private readonly ignored = new Set<string>();
   private rpc?: CodexRpc;
+  /** What this gateway has taken on; `postedPath` has it once it is sent. */
+  private readonly posted: Map<string, Posted>;
 
-  constructor(private readonly deps: CodexBridgeDeps) {}
+  constructor(private readonly deps: CodexBridgeDeps) { this.posted = new Map(Object.entries(this.readPosted())); }
+
+  private readPosted(): Record<string, Posted> {
+    try { return { ...JSON.parse(readFileSync(this.deps.postedPath ?? "", "utf8")) as Record<string, Posted> }; } catch { return {}; } // none yet
+  }
+
+  private savePosted(id: string, posted?: Posted): void {
+    const path = this.deps.postedPath;
+    if (!path) return;
+    const { [id]: _before, ...others } = this.readPosted();
+    const all = Object.entries(posted ? { ...others, [id]: posted } : others).slice(-POSTED_LIMIT);
+    try {
+      mkdirSync(dirname(path), { recursive: true, mode: 0o700 });
+      writeFileSync(`${path}.tmp`, JSON.stringify(Object.fromEntries(all)) + "\n", { mode: 0o600 });
+      renameSync(`${path}.tmp`, path);
+    } catch (error) { this.deps.log(`[codex] ${path}: ${String(error)}`); }
+  }
 
   /** Connect, keep reconnecting, and scan for threads until `stopping()`. */
   async run(stopping: () => boolean): Promise<void> {
@@ -176,26 +205,44 @@ export class CodexBridge {
     const connId = `codex:${id}`;
     const opened = await this.deps.gateway.open({ connId, cwd });
     if (!opened.ok) {
-      // Not enabled, or the directory already has a session: try again next scan.
+      // Not enabled, or the directory already has a session: try again next scan. Its answers are not for Telegram.
+      if (this.posted.delete(id)) this.savePosted(id);
       this.threads.set(id, { connId, cwd, subscribed: false, items: [], stopped: true });
       return;
     }
     for (const text of opened.notices) this.deps.log(`[codex] ${cwd}: ${text}`);
     const tracked: Tracked = { connId, cwd, subscribed: false, items: [] };
     this.threads.set(id, tracked);
-    await this.subscribe(id, tracked);
+    if (!this.posted.has(id)) {
+      this.posted.set(id, { at: Math.floor(Date.now() / 1000) * 1000 });
+      this.savePosted(id, this.posted.get(id));
+    }
     const home = homedir();
     const shown = cwd === home || cwd.startsWith(`${home}/`) ? `~${cwd.slice(home.length)}` : cwd;
     // Not awaited: under Telegram's rate limit this thread's messages, and the next threads, would wait for it.
     void this.deps.gateway.notice(connId, `Codex 会话已接入。本话题对应目录 ${shown}`).catch(() => undefined);
+    await this.subscribe(id, tracked);
     void this.pump(id, tracked);
   }
 
+  /** From here on its events arrive. Turns that ended before, while nobody listened, are posted now. */
   private async subscribe(id: string, tracked: Tracked): Promise<void> {
+    let turns: Turn[];
     try {
-      await this.rpc?.call("thread/resume", { threadId: id, excludeTurns: true });
+      const resumed = await this.rpc?.call<{ initialTurnsPage?: { data: Turn[] } | null }>("thread/resume", { threadId: id, excludeTurns: true,
+        initialTurnsPage: { limit: MISSED_LIMIT, sortDirection: "desc", itemsView: "summary" } });
       tracked.subscribed = true;
-    } catch { /* not on disk yet: retried by the next scan */ }
+      turns = resumed?.initialTurnsPage?.data ?? [];
+    } catch { return; /* not on disk yet: retried by the next scan */ }
+    const posted = this.posted.get(id);
+    if (!posted) return;
+    // Newest first. The last posted one can be missing: taken back in the terminal, or more than MISSED_LIMIT turns ago.
+    const last = turns.findIndex(turn => turn.id === posted.turnId);
+    // A running turn has no completedAt: it is announced when it ends.
+    const missed = turns.slice(0, last < 0 ? undefined : last).filter(turn => (turn.completedAt ?? 0) * 1000 >= posted.at);
+    for (const turn of missed.reverse()) {
+      void this.finish(id, tracked, turn, turnAnswer(turn.items)).catch(e => this.deps.log(`[codex] missed turn: ${String(e)}`));
+    }
   }
 
   private forget(id: string): void {
@@ -270,7 +317,7 @@ export class CodexBridge {
       const turn = params.turn as Turn;
       tracked.activeTurnId = undefined;
       tracked.awaitingRead = false;
-      await this.finish(tracked, turn, turnAnswer(tracked.items.length ? tracked.items : turn.items));
+      await this.finish(id, tracked, turn, turnAnswer(tracked.items.length ? tracked.items : turn.items));
       tracked.items = [];
     } else if (method === "thread/status/changed" && tracked.awaitingRead
       && (params.status as { type?: string } | undefined)?.type === "idle") {
@@ -279,16 +326,22 @@ export class CodexBridge {
       tracked.activeTurnId = undefined;
       const read = await this.rpc?.call<{ thread: { turns: Turn[] } }>("thread/read", { threadId: id, includeTurns: true });
       const turn = read?.thread.turns.at(-1);
-      if (turn) await this.finish(tracked, turn, turnAnswer(turn.items));
+      if (turn) await this.finish(id, tracked, turn, turnAnswer(turn.items));
       await this.subscribe(id, tracked);
     } else if (method === "thread/closed") {
       this.forget(id);
     }
   }
 
-  private async finish(tracked: Tracked, turn: Turn, answer: string): Promise<void> {
+  private async finish(id: string, tracked: Tracked, turn: Turn, answer: string): Promise<void> {
+    if (turn.id === this.posted.get(id)?.turnId) return; // found in the history and announced as well
+    const posted = { turnId: turn.id, at: turn.completedAt ? turn.completedAt * 1000 : Date.now() };
+    this.posted.set(id, posted);
     const failed = turn.status === "failed" ? `Codex 回合失败：${turn.error?.message ?? "未知错误"}` : "";
-    await this.deps.gateway.turnCompleted(tracked.connId, [answer, failed].filter(Boolean).join("\n\n"), turn.status === "interrupted");
+    try {
+      await this.deps.gateway.turnCompleted(tracked.connId, [answer, failed].filter(Boolean).join("\n\n"),
+        turn.status === "interrupted", Date.now() - posted.at);
+    } finally { this.savePosted(id, posted); } // also when Telegram refused it: it would do so again
   }
 }
 

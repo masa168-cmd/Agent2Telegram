@@ -29,6 +29,8 @@ const POLL_HOLD_MS = 20_000;
 // A brief conflict is normal while an old poller hands over; a lasting one is another program.
 const CONFLICT_FIRST_RETRY_MS = 5_000;
 const CONFLICT_RETRY_MS = 60_000;
+/** Sessions register again within about 5 s of the gateway's start (they try every 5 s at the latest). */
+const SESSIONS_BACK_MS = 10_000;
 
 function log(text: string): void {
   process.stdout.write(`${new Date().toISOString()} ${text}\n`);
@@ -167,6 +169,7 @@ async function serveAgent(spec: AgentSpec, stopping: () => boolean, onStop: Arra
     ...(spec.isEnabled ? { isEnabled: spec.isEnabled } : {}),
     ...(spec.commands ? { commands: spec.commands } : {}),
     getConfig: () => config,
+    sessionsBackBy: Date.now() + SESSIONS_BACK_MS,
     log: (text: string) => log(`${tag} ${text}`),
     api: (method, body) => telegramApi(config.botToken!, method, body, abort.signal, config.apiBase),
     transport: createTelegramTransport(() => config, { getAbortSignal: () => abort.signal }),
@@ -197,7 +200,7 @@ async function serveAgent(spec: AgentSpec, stopping: () => boolean, onStop: Arra
         else if (req.url === "/open") {
           reply = await gateway.open({ connId, cwd: str(body.cwd), claudeSessionId: str(body.claudeSessionId) || undefined,
             pid: num(body.pid), pane: str(body.pane) || undefined, modDir: str(body.modDir) || undefined,
-            legacyThreadId: num(body.legacyThreadId) });
+            legacyThreadId: num(body.legacyThreadId), taken: num(body.taken) });
         } else if (req.url === "/poll") {
           const ids = Array.isArray(body.messageIds) ? body.messageIds.filter((id): id is number => typeof id === "number") : [];
           const left = new AbortController();
@@ -235,7 +238,7 @@ async function serveAgent(spec: AgentSpec, stopping: () => boolean, onStop: Arra
   if (spec.thin) await gateway.registerCommands().catch(error => log(`${tag} setMyCommands failed: ${String(error)}`));
   log(`${tag} polling for ${bot!.name}`);
   if (spec.agent === "codex") {
-    void new CodexBridge({ gateway, connect: () => connectCodex(), log }).run(stopping)
+    void new CodexBridge({ gateway, connect: () => connectCodex(), log, postedPath: join(runtimeDir(spec.dataDir), "posted.json") }).run(stopping)
       .catch(error => log(`${tag} bridge failed: ${String(error)}`));
   }
   let conflicts = 0;

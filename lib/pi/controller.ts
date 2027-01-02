@@ -1683,10 +1683,11 @@ export function createTelegramController(deps: {
           .catch(ctrlLog.swallow("warn", "sendText bridge outage notice failed", { chatId }));
         return;
       }
-      const parsed = parseLeadingCommand(text);
-      const basePrompt = parsed
-        ? `/${parsed.name.replace(/_/g, "-")}${parsed.args ? ` ${parsed.args}` : ""}`
-        : trimmed || "";
+      // The text goes to Pi as typed: `/srv/my_data` is a path. Only the name of a template gets its "-" back,
+      // for one picked from Telegram's menu while Pi's command list (used above) cannot be read.
+      const command = parseLeadingCommand(text);
+      const template = command && deps.getSession()?.promptTemplates?.find(({ name }) => name === command.name.replace(/_/g, "-"));
+      const basePrompt = template ? `/${template.name}${trimmed.slice(command.name.length + 1)}` : trimmed;
       const quotedBlock = buildTelegramReplyContextBlock(message);
       const finalPrompt = (mediaBlock: string): string => {
         const promptText = `${basePrompt}${mediaBlock}`.trim();

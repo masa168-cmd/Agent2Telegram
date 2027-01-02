@@ -172,7 +172,8 @@ async function serveAgent(spec: AgentSpec, stopping: () => boolean, onStop: Arra
     transport: createTelegramTransport(() => config, { getAbortSignal: () => abort.signal }),
     // The gateway is not in the agent's process tree, so the helper outlives it.
     ...(spec.agent === "claude" ? {
-      saveFile: (cwd: string, fileId: string, fileName?: string) => saveTelegramFile(config, cwd, fileId, fileName, abort.signal),
+      saveFile: (cwd: string, fileId: string, fileName: string | undefined, signal: AbortSignal) =>
+        saveTelegramFile(config, cwd, fileId, fileName, AbortSignal.any([abort.signal, signal])),
       startRestart: (job: object) => {
         spawn(process.execPath, [helper, JSON.stringify({ ...job, logPath: join(runtimeDir(spec.dataDir), "restart.jsonl") })],
           { detached: true, stdio: "ignore" }).unref();

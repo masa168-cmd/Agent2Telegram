@@ -163,6 +163,17 @@ describe("CodexBridge", () => {
     expect(t.texts().at(-1)).toContain("现在没有在线的 Codex 会话");
   });
 
+  it("says how many messages were left when the thread closed", async () => {
+    const t = setup([{ id: "t1", cwd: "/work/a", onDisk: true }]);
+    await t.bridge.scan();
+    const call = t.codex.rpc.call;
+    t.codex.rpc.call = (method, params) => method === "turn/start" ? new Promise(() => undefined) : call(method, params);
+    await t.say("修一下测试"); // Codex never answers this one
+    await t.say("顺便看看日志"); // still waiting behind it
+    await t.bridge.onNotification("thread/closed", { threadId: "t1" });
+    await until(() => t.texts().includes("Codex 会话已断开，有 2 条消息没有处理，请重新发送。"));
+  });
+
   it("picks the final answer, else the last message", () => {
     expect(turnAnswer([{ type: "agentMessage", text: "a", phase: "final_answer" }, { type: "agentMessage", text: "b", phase: "commentary" }])).toBe("a");
     expect(turnAnswer([{ type: "agentMessage", text: "a", phase: null }, { type: "reasoning" }, { type: "agentMessage", text: "b", phase: null }])).toBe("b");

@@ -2,6 +2,14 @@
 
 ## [Unreleased]
 
+- Pi: a message that only starts like a command reaches the model as it was typed. Every `_` in its first word became a `-` (`/srv/my_data` arrived as `/srv/my-data`) and a line break after that word became a space, in captions too. Only the name of one of Pi's own templates still gets its `-` back, for one picked from Telegram's menu while Pi's command list cannot be read.
+
+- Claude Code and Codex: messages no longer vanish when the session is gone. What came in after Claude Code was killed, before the gateway noticed (up to 10 s), used to be lost without a word; now the topic says how many messages were not handled, as it does for Pi. That covers text, commands, photos and files, one handed over at that very moment, and a Claude Code that is frozen (noticed after about a minute). An album still being collected, or a file still downloading, goes to whoever serves the topic by then, or gets the "没有在线…" notice. When only the connection broke, or Claude Code loaded the plugin again, the session gets what came in meanwhile. Messages it had already taken, such as those waiting until it is idle, are not counted.
+
+- Claude Code: a download that hangs no longer stops the Bot's other topics for 5 minutes (Node's own limit). After 1 minute it has failed: the topic says so, and everything else goes on. `GatewayDeps.saveFile` now gets an `AbortSignal`.
+
+- Claude Code sessions are back within seconds after a gateway restart. Registering used to wait until the "会话已接入" notice was sent, and with many sessions at once Telegram's rate limit holds some notices for longer than the 30 s Claude Code waits: the terminal said "Telegram 网关未运行", and it took up to two minutes and several tries. These notices, and "正在重启…" of `/restart`, now go out in the background, one per session.
+
 - Pi: a saved `/context-budget` also applies to the session that `/new` from Telegram starts. That session, and a `/fork` after it, took themselves for part of the old session's Telegram command and refused the budget: only the terminal said so ("上下文预算未应用…"), and Pi went on with the model's full window and compacted much later. Without a `/new` before them, `/clone`, `/reload`, `/resume`, `/fork` and `/cd` were not affected.
 
 - Pi: a path typed in the topic answers the dialog that asks for it. After a bare `/cd`, `/srv/project` was taken for an unknown command and went to the model. Now only real commands pass a waiting dialog; any other text is its answer, or gets the "A dialog is waiting in the terminal…" notice when the dialog takes no text.

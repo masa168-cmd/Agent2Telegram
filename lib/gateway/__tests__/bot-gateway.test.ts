@@ -18,7 +18,8 @@ afterEach(() => {
 
 function setup(initial: TelegramConfig = { botToken: TOKEN, forumChatId: CHAT, allowedUserId: USER },
   options: { dataDir?: string; alive?: (pid: number) => boolean; isEnabled?: (cwd: string) => boolean;
-    rich?: boolean; topicsPath?: string; saveFile?: (cwd: string, fileId: string, fileName?: string) => Promise<string> } = {}) {
+    rich?: boolean; topicsPath?: string;
+    saveFile?: (cwd: string, fileId: string, fileName: string | undefined, signal: AbortSignal) => Promise<string> } = {}) {
   const dataDir = options.dataDir ?? mkdtempSync(join(tmpdir(), "claude-gateway-"));
   if (!options.dataDir) dirs.push(dataDir);
   let config: TelegramConfig = { ...initial };
@@ -204,6 +205,19 @@ describe("BotGateway sessions and topics", () => {
     expect(announced().at(-1)?.text).toBe("Claude Code 会话已接入。本话题对应目录 ~/proj");
   });
 
+  it("does not keep Claude Code waiting for a notice that Telegram holds back", async () => {
+    const t = setup();
+    t.sendText.mockImplementation(() => new Promise(() => undefined)); // the rate limit: up to a minute
+    const open = (connId: string, pid: number) =>
+      t.gateway.open({ connId, cwd: "/work/alpha", pid, pane: "%3", modDir: "/m", claudeSessionId: "s1" });
+    expect(await open("a", 100)).toMatchObject({ ok: true, threadId: 77 });
+    expect(await open("a", 100)).toMatchObject({ ok: true, threadId: 77 }); // registers again meanwhile: nothing new to say
+    expect(await t.gateway.prepareRestart("a", "s1")).toBe(true);
+    expect(await open("b", 200)).toMatchObject({ ok: true, threadId: 77 });
+    expect(t.sendText.mock.calls.map(call => call[1])).toEqual([
+      "Claude Code 会话已接入。本话题对应目录 /work/alpha", "正在重启 Claude Code…", "Claude Code 已重启，对话已接上。"]);
+  });
+
   it("does not announce Pi (rich) or sessions without a Claude session id (Codex)", async () => {
     const pi = setup(undefined, { rich: true });
     await pi.gateway.open({ connId: "p", cwd: "/work/alpha", pid: 100, claudeSessionId: "s1" });
@@ -277,7 +291,7 @@ describe("BotGateway media (thin)", () => {
     const t = setup(undefined, { saveFile });
     await t.gateway.open({ connId: "a", cwd: "/work/alpha" });
     await t.gateway.handleUpdate(mediaMessage({ ...PHOTO, caption: " what is this? " }));
-    expect(saveFile).toHaveBeenCalledWith("/work/alpha", "large", undefined);
+    expect(saveFile).toHaveBeenCalledWith("/work/alpha", "large", undefined, expect.any(AbortSignal));
     expect(await events(t.gateway, "a")).toEqual([{ type: "prompt", text: "what is this?\n[Telegram 图片] /cache/uploads/alpha/large.jpg" }]);
     expect(t.sent).toEqual([]);
   });
@@ -299,6 +313,25 @@ describe("BotGateway media (thin)", () => {
     expect(t.sent.at(-1)?.text).toContain("404");
   });
 
+  it("gives up a download that hangs after a minute and says so, so the Bot's other topics go on", async () => {
+    vi.useFakeTimers();
+    const t = setup(undefined, { saveFile: (_cwd, fileId, _name, signal) => fileId === "quick" ? Promise.resolve("/cache/quick.jpg")
+      : new Promise((_done, fail) => signal.addEventListener("abort", () => fail(signal.reason))) });
+    await t.gateway.open({ connId: "a", cwd: "/work/alpha" });
+    await t.gateway.handleUpdate(mediaMessage({ photo: [{ file_id: "quick" }] }));
+    expect(await events(t.gateway, "a")).toEqual([{ type: "prompt", text: "[Telegram 图片] /cache/quick.jpg" }]);
+    expect(vi.getTimerCount()).toBe(0);
+    let done = false;
+    void t.gateway.handleUpdate(mediaMessage(PHOTO)).then(() => { done = true; });
+    await vi.advanceTimersByTimeAsync(59_999);
+    expect(done).toBe(false);
+    await vi.advanceTimersByTimeAsync(1);
+    expect(done).toBe(true);
+    expect(t.sent).toEqual([{ chatId: CHAT, threadId: 77, text: "图片下载失败，本条未处理：1 分钟内没有下载完" }]);
+    t.gateway.broadcastLog("next");
+    expect(await t.gateway.poll("a", 0)).toEqual({ events: [{ type: "log", text: "next" }] }); // no prompt came before it
+  });
+
   it("answers other media with a notice and drops the caption", async () => {
     const saveFile = vi.fn(async () => "/cache/p.jpg");
     const t = setup(undefined, { saveFile });
@@ -315,7 +348,7 @@ describe("BotGateway media (thin)", () => {
     const t = setup(undefined, { saveFile });
     await t.gateway.open({ connId: "a", cwd: "/work/alpha" });
     await t.gateway.handleUpdate(mediaMessage({ document: { file_id: "d1", file_name: "报告.pdf", file_size: 2048 }, caption: "summarize" }));
-    expect(saveFile).toHaveBeenCalledWith("/work/alpha", "d1", "报告.pdf");
+    expect(saveFile).toHaveBeenCalledWith("/work/alpha", "d1", "报告.pdf", expect.any(AbortSignal));
     expect(await events(t.gateway, "a")).toEqual([{ type: "prompt", text: "summarize\n[Telegram 文件] 报告.pdf → /cache/123-报告.pdf" }]);
     expect(t.sent).toEqual([]);
   });
@@ -822,8 +855,11 @@ describe("BotGateway sessions without a usable pid (Pi in a container)", () => {
   it("takes the same session back at once, before the old connection is given up", async () => {
     const t = await connected();
     t.poll().kill();
+    await t.gateway.handleUpdate(topicMessage("for the one before"));
     expect(await t.open("b", "s1")).toMatchObject({ ok: true, threadId: 77 });
     expect(t.gateway.sessionCount).toBe(1);
+    // Without a pid this may be another process (the container started again): reported, not handed over.
+    expect(t.sent.map(m => m.text)).toEqual(["Pi 会话已断开，有 1 条消息没有处理，请重新发送。"]);
   });
 
   it("keeps messages for a connection that comes back, and delivers them once", async () => {
@@ -936,20 +972,148 @@ describe("BotGateway sessions without a usable pid (Pi in a container)", () => {
     await vi.advanceTimersByTimeAsync(1_000);
     expect(t.sent).toEqual([]);
   });
+});
 
-  it("leaves Claude Code to the existing checks when a poll connection breaks", async () => {
+describe("BotGateway when Claude Code is gone without a goodbye (thin)", () => {
+  const photo = mediaMessage({ ...PHOTO, caption: "look" });
+  const albumPhoto = (id: string) => mediaMessage({ media_group_id: "g", photo: [{ file_id: id, file_size: 1 }] });
+  const unhandled = (count: number) => `Claude Code 会话已断开，有 ${count} 条消息没有处理，请重新发送。`;
+  const offline = "目录 /work/alpha 现在没有在线的 Claude Code 会话，本条未处理。";
+
+  /** Claude Code (process 100, session s1) in the topic of /work/alpha; each poll has a connection that can break. */
+  async function connected(options: Parameters<typeof setup>[1] & { noPid?: boolean } = {}) {
     vi.useFakeTimers();
-    const t = setup();
-    await t.gateway.open({ connId: "a", cwd: "/work/alpha", claudeSessionId: "s1" });
+    const live = new Set([100, 200]);
+    const t = setup(undefined, { alive: pid => live.has(pid), saveFile: async (_cwd, id) => `/cache/${id}.jpg`, ...options });
+    const open = (connId: string, pid = 100, claudeSessionId = "s1") => t.gateway.open({ connId, cwd: "/work/alpha",
+      ...(options.noPid ? {} : { pid }), pane: "%3", modDir: "/m", claudeSessionId });
+    const poll = (connId = "a") => {
+      const connection = new AbortController();
+      return { reply: t.gateway.poll(connId, 20_000, [], connection.signal), breaks: () => connection.abort() };
+    };
+    /** `kill -9`: its connections break at once, the next check finds the process gone. */
+    const kill = (waiting?: ReturnType<typeof poll>) => { waiting?.breaks(); live.delete(100); };
+    await open("a");
     await t.gateway.poll("a", 0); // the "topic created" log
-    const connection = new AbortController();
-    const reply = t.gateway.poll("a", 20_000, [], connection.signal);
-    connection.abort();
+    const texts = () => t.sent.slice(1).map(m => m.text); // without "会话已接入"
+    return { ...t, open, poll, kill, texts };
+  }
+
+  it("says how many messages it left unhandled: text, commands and pictures, but no log lines", async () => {
+    const t = await connected();
+    t.kill(t.poll());
+    for (const update of [topicMessage("are you there?"), topicMessage("/restart"), photo]) await t.gateway.handleUpdate(update);
+    t.gateway.broadcastLog("a polling conflict");
+    t.gateway.reap();
+    expect(t.gateway.sessionCount).toBe(0);
+    expect(t.texts()).toEqual([unhandled(3)]);
+    expect(t.sent.at(-1)).toMatchObject({ chatId: CHAT, threadId: 77 });
+  });
+
+  it("counts a message that went out just as it died, but none that it had taken", async () => {
+    const t = await connected();
+    const first = t.poll();
+    await t.gateway.handleUpdate(topicMessage("taken"));
+    expect(await first.reply).toEqual({ events: [{ type: "prompt", text: "taken" }] });
+    const second = t.poll(); // it asks again: the first one arrived
+    await t.gateway.handleUpdate(topicMessage("into the void"));
+    expect(await second.reply).toMatchObject({ events: [{}] });
+    t.kill();
+    await t.gateway.handleUpdate(topicMessage("a moment later"));
+    t.gateway.reap();
+    expect(t.texts()).toEqual([unhandled(2)]);
+  });
+
+  it.each([false, true])("keeps messages for a connection that only broke, and delivers them once (pid unknown: %s)", async (noPid) => {
+    const t = await connected({ noPid });
+    const waiting = t.poll();
+    waiting.breaks();
+    expect(await waiting.reply).toEqual({ events: [] });
+    await t.gateway.handleUpdate(topicMessage("while it was away"));
     vi.advanceTimersByTime(SESSION_LOST_MS);
     t.gateway.reap();
     expect(t.gateway.sessionCount).toBe(1);
-    await t.gateway.handleUpdate(topicMessage("hi"));
-    expect(await reply).toMatchObject({ events: [{}] });
+    expect(await t.poll().reply).toEqual({ events: [{ type: "prompt", text: "while it was away" }] });
+    t.poll();
+    t.gateway.close("a");
+    expect(t.texts()).toEqual([]);
+  });
+
+  it("hands them over when the same session registers again from the same process (a plugin reload)", async () => {
+    const t = await connected();
+    t.poll().breaks();
+    await t.gateway.handleUpdate(topicMessage("before"));
+    let confirm!: () => void;
+    t.api.mockImplementationOnce(() => new Promise<true>(done => { confirm = () => done(true); }));
+    const opening = t.open("b");
+    await vi.waitFor(() => expect(confirm).toBeDefined());
+    await t.gateway.handleUpdate(topicMessage("while the topic is checked"));
+    confirm();
+    expect(await opening).toMatchObject({ ok: true, threadId: 77 });
+    expect(await t.poll("b").reply).toEqual({ events: [
+      { type: "prompt", text: "before" }, { type: "prompt", text: "while the topic is checked" }] });
+    expect(t.texts()).toEqual([]);
+  });
+
+  it("keeps the topic while the same connection registers again (/clear, a failed poll)", async () => {
+    let finish!: (path: string) => void;
+    const t = await connected({ saveFile: () => new Promise(done => { finish = done; }) });
+    const downloading = t.gateway.handleUpdate(photo);
+    let confirm!: () => void;
+    t.api.mockImplementationOnce(() => new Promise<true>(done => { confirm = () => done(true); }));
+    const opening = t.open("a", 100, "s2");
+    await vi.waitFor(() => expect(confirm).toBeDefined());
+    finish("/cache/large.jpg");
+    await downloading;
+    await t.gateway.handleUpdate(topicMessage("next"));
+    confirm();
+    expect(await opening).toMatchObject({ ok: true, threadId: 77 });
+    expect(await t.poll().reply).toEqual({ events: [
+      { type: "prompt", text: "look\n[Telegram 图片] /cache/large.jpg" }, { type: "prompt", text: "next" }] });
+    expect(t.texts()).toEqual(["Claude Code 会话已接入。本话题对应目录 /work/alpha"]);
+  });
+
+  it("does not hand them to another process that resumes the session: it says so instead", async () => {
+    const t = await connected();
+    t.kill(t.poll());
+    await t.gateway.handleUpdate(topicMessage("lost"));
+    expect(await t.open("b", 200)).toMatchObject({ ok: true, threadId: 77 });
+    expect(t.texts()).toEqual([unhandled(1)]);
+    t.poll("b");
+    t.gateway.close("b");
+    expect(t.texts()).toEqual([unhandled(1)]);
+  });
+
+  it("says nothing when it restarts or exits after it took everything", async () => {
+    const t = await connected();
+    const first = t.poll();
+    await t.gateway.handleUpdate(topicMessage("/restart"));
+    expect(await first.reply).toEqual({ events: [{ type: "restart" }] });
+    await t.gateway.prepareRestart("a", "s1");
+    t.gateway.close("a"); // it may leave without another poll
+    await t.open("b", 200);
+    expect(t.texts()).toEqual(["正在重启 Claude Code…", "Claude Code 已重启，对话已接上。"]);
+  });
+
+  it("gives an album, and a picture still downloading, to the session in the topic by then, or says nobody is there", async () => {
+    let finish!: (path: string) => void;
+    const t = await connected({ saveFile: async (_cwd, id) => id === "large" ? new Promise(done => { finish = done; }) : `/cache/${id}.jpg` });
+    // Killed while the album is collected and the picture downloads; the next session is there before both are ready.
+    for (const id of ["p1", "p2"]) await t.gateway.handleUpdate(albumPhoto(id));
+    const downloading = t.gateway.handleUpdate(photo);
+    t.kill();
+    await t.open("b", 200, "s2");
+    finish("/cache/large.jpg");
+    await downloading;
+    await vi.advanceTimersByTimeAsync(5_000);
+    expect(await t.poll("b").reply).toEqual({ events: [{ type: "prompt", text: "look\n[Telegram 图片] /cache/large.jpg" },
+      { type: "prompt", text: "[Telegram 图片 1/2] /cache/p1.jpg\n[Telegram 图片 2/2] /cache/p2.jpg" }] });
+    t.poll("b");
+    // Nobody follows this time.
+    await t.gateway.handleUpdate(albumPhoto("p3"));
+    t.gateway.close("b");
+    await vi.advanceTimersByTimeAsync(5_000);
+    await vi.waitFor(() => expect(t.texts().slice(1)).toEqual([offline])); // after the second "会话已接入"
   });
 });
 

@@ -12,6 +12,7 @@ type Options = {
   gaps?: Partial<Record<TuiFeature, string>>;
   sessionGap?: string;
   catalog?: string[];
+  templates?: string[];
   streaming?: boolean;
   fail?: string;
   during?: (ui: any) => Promise<unknown>;
@@ -40,6 +41,7 @@ function harness(options: Options = {}) {
   });
   const session: any = {
     isStreaming: options.streaming === true,
+    ...(options.templates ? { promptTemplates: options.templates.map((name) => ({ name })) } : {}),
     abort: vi.fn(async () => undefined),
     prompt: vi.fn(async () => {
       if (options.fail) throw new Error(options.fail);
@@ -217,6 +219,21 @@ describe("command names", () => {
     const h = harness({ terminal: true, catalog: ["my-template", "my_template"] });
     await h.say("/my_template");
     expect(submitted).toEqual(["/my_template"]);
+  });
+
+  it.each(["/srv/my_data what is there?", "/my_data is full", "/srv/my-app/new_file.txt", "/srv/app\nwhat is  this?"])(
+    "leaves a message that only starts like a command as it was typed: %j", async (text) => {
+    const h = harness({ terminal: true, catalog: ["compact", "my-template"], templates: ["my-template"] });
+    await h.say(text);
+    expect(h.session.prompt.mock.calls).toEqual([[text, { source: "interactive" }]]);
+    expect(submitted).toEqual([]);
+  });
+
+  it("still finds a template picked from Telegram's menu when Pi's command list cannot be read", async () => {
+    const h = harness({ terminal: true, catalog: [], templates: ["my-template"] });
+    await h.say("/my_template a_b c");
+    await h.say("/other_template a_b c");
+    expect(h.session.prompt.mock.calls.map((call: unknown[]) => call[0])).toEqual(["/my-template a_b c", "/other_template a_b c"]);
   });
 });
 

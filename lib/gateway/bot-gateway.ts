@@ -91,9 +91,10 @@ export type GatewayDeps = {
   isEnabled?: (cwd: string) => boolean;
   /**
    * Thin mode: download a photo or file for the session in `cwd`, returning its
-   * local path (`fileName`: a file's own name). Left out: both get a notice.
+   * local path (`fileName`: a file's own name). `signal` aborts after
+   * DOWNLOAD_TIMEOUT_MS. Left out: both get a notice.
    */
-  saveFile?: (cwd: string, fileId: string, fileName?: string) => Promise<string>;
+  saveFile?: (cwd: string, fileId: string, fileName: string | undefined, signal: AbortSignal) => Promise<string>;
   /** How long an album waits for its next item (default ALBUM_WAIT_MS). */
   albumWaitMs?: number;
   now?: () => number;
@@ -121,10 +122,12 @@ const ALBUM_WAIT_MS = 5_000;
 const ALBUM_MAX_ITEMS = 10;
 /** The Bot API's limit on what a bot can download. */
 const DOWNLOAD_LIMIT_BYTES = 20 * 1024 * 1024;
+/** Until a download ends, the Bot's other topics get nothing: a hanging one is given up. */
+const DOWNLOAD_TIMEOUT_MS = 60_000;
 
 /** `fileId`: a photo or file the client can take; `fileName` and `size` for a file. */
 type MediaItem = { media: keyof TelegramMessage; fileId?: string; fileName?: string; size?: number };
-type MediaBatch = { session: Session; chatId: number; threadId: number; captions: string[]; items: MediaItem[] };
+type MediaBatch = { cwd: string; chatId: number; threadId: number; captions: string[]; items: MediaItem[] };
 
 /** Pi's older store may hold `threadId: null` for a create whose result was unknown: read as absent. */
 type TopicStore = { version: 1; topics: Record<string, { threadId: number | null; cwd: string; updatedAt: string; state?: string }> };
@@ -220,7 +223,7 @@ function defaultPidAlive(pid: number): boolean {
 export class BotGateway {
   private readonly sessions = new Map<string, Session>();
   private readonly pending = new Map<string, Pending>();
-  /** Albums still collecting, by connection and media group. */
+  /** Albums still collecting, by topic and media group. */
   private readonly albums = new Map<string, MediaBatch & { timer?: ReturnType<typeof setTimeout> }>();
   /** Claude sessions that asked for /restart: say "restarted" when they open again. */
   private readonly restarting = new Set<string>();
@@ -326,7 +329,7 @@ export class BotGateway {
     }
     const previous = this.sessions.get(request.connId);
     const queue = previous?.queue ?? [];
-    let threadId: number | undefined;
+    let threadId = previous?.threadId;
     for (const other of [...this.sessions.values()]) {
       if (other === previous) continue;
       const replaces = other.replaced && other.pid === request.pid;
@@ -335,9 +338,13 @@ export class BotGateway {
         if (replaces && request.pid !== undefined) this.drop(other);
         continue;
       }
-      // The session this one replaces leaves it the topic and what came in meanwhile.
-      if (replaces) { queue.push(...other.queue.splice(0)); threadId = other.threadId; }
       const sameClaude = !!request.claudeSessionId && other.claudeSessionId === request.claudeSessionId;
+      // The session this one replaces leaves it the topic and what came in meanwhile. So does its own
+      // earlier connection from the same process (Claude Code loaded the plugin again).
+      if (replaces || (sameClaude && request.pid !== undefined && other.pid === request.pid)) {
+        queue.push(...other.queue.splice(0));
+        threadId = other.threadId;
+      }
       if (replaces || sameClaude || this.isGone(other)) { this.drop(other); continue; }
       return { ok: false, reason: `此目录已有另一个 ${this.label} 会话接入 Telegram；同一目录只接一个会话。` };
     }
@@ -355,11 +362,12 @@ export class BotGateway {
       session.threadId = undefined;
       notices.push(`Telegram 话题创建失败：${String(error)}`);
     }
+    // Not awaited: Telegram's rate limit can hold a notice longer than Claude Code waits for this reply (30 s).
     if (request.claudeSessionId && this.restarting.delete(request.claudeSessionId)) {
-      await this.noticeTo(session, "Claude Code 已重启，对话已接上。").catch(() => undefined);
+      void this.noticeTo(session, "Claude Code 已重启，对话已接上。").catch(() => undefined);
     } else if (!this.rich && request.claudeSessionId && this.announced.get(cwd) !== request.claudeSessionId) {
       // Pi (rich) posts its own divider; Codex says it in codex.ts.
-      await this.noticeTo(session, `${this.label} 会话已接入。本话题对应目录 ${shownDir(cwd)}`).catch(() => undefined);
+      void this.noticeTo(session, `${this.label} 会话已接入。本话题对应目录 ${shownDir(cwd)}`).catch(() => undefined);
     }
     if (!this.rich && request.claudeSessionId && session.threadId !== undefined) this.announced.set(cwd, request.claudeSessionId);
     return { ok: true, ...(session.threadId === undefined ? {} : { threadId: session.threadId }), notices,
@@ -394,11 +402,11 @@ export class BotGateway {
       };
       session.waiter = finish;
       // The client is gone: what comes in now waits in the queue, for its next poll or for `drop` to report.
-      // Without a pid this is also the first sign that the session itself is gone.
-      if (this.rich) left?.addEventListener("abort", () => {
+      // For a rich one without a pid this is also the first sign that the session itself is gone.
+      left?.addEventListener("abort", () => {
         if (session.waiter !== finish) return;
         finish([]);
-        if (session.pid === undefined) session.lostAt = this.now();
+        if (this.rich && session.pid === undefined) session.lostAt = this.now();
       }, { once: true });
     });
   }
@@ -470,7 +478,8 @@ export class BotGateway {
     if (!removeFromMap) return;
     if (this.sessions.get(session.connId) === session) this.sessions.delete(session.connId);
     // Messages it did not take any more: nobody handled them, so say so.
-    const unread = [...session.handed, ...session.queue].filter(e => e.type === "update" && e.update.message).length;
+    const unread = [...session.handed, ...session.queue]
+      .filter(e => e.type === "update" ? e.update.message : e.type !== "log").length;
     if (unread > 0) {
       void this.noticeTo(session, `${this.label} 会话已断开，有 ${unread} 条消息没有处理，请重新发送。`).catch(() => undefined);
     }
@@ -516,8 +525,7 @@ export class BotGateway {
     if (threadId === undefined || (!text && !media)) return;
     const session = this.sessionForThread(threadId);
     if (!session) {
-      const cwd = await this.topicCwd(threadId);
-      if (cwd) await this.deps.transport.sendText(chatId, escapeHtml(`目录 ${cwd} 现在没有在线的 ${this.label} 会话，本条未处理。`), threadId);
+      await this.sayOffline(chatId, threadId);
       return;
     }
     if (media) {
@@ -542,6 +550,12 @@ export class BotGateway {
     } else this.push(session, { type: "prompt", text });
   }
 
+  /** Nobody serves this topic: say so, when it is the topic of a directory. */
+  private async sayOffline(chatId: number, threadId: number): Promise<void> {
+    const cwd = await this.topicCwd(threadId);
+    if (cwd) await this.deps.transport.sendText(chatId, escapeHtml(`目录 ${cwd} 现在没有在线的 ${this.label} 会话，本条未处理。`), threadId);
+  }
+
   /** One message, or one item of an album: an album is collected first and handled as one message. */
   private async promptWithMedia(session: Session, chatId: number, threadId: number, message: TelegramMessage,
     media: keyof TelegramMessage, caption: string): Promise<void> {
@@ -552,11 +566,11 @@ export class BotGateway {
       : { media };
     const group = message.media_group_id;
     if (group === undefined) {
-      await this.deliverMedia({ session, chatId, threadId, captions: [caption], items: [item] });
+      await this.deliverMedia({ cwd: session.cwd, chatId, threadId, captions: [caption], items: [item] });
       return;
     }
-    const key = `${session.connId}\n${group}`;
-    const album = this.albums.get(key) ?? { session, chatId, threadId, captions: [], items: [] };
+    const key = `${threadId}\n${group}`;
+    const album = this.albums.get(key) ?? { cwd: session.cwd, chatId, threadId, captions: [], items: [] };
     this.albums.set(key, album);
     album.captions.push(caption);
     album.items.push(item);
@@ -567,17 +581,19 @@ export class BotGateway {
   }
 
   /** Photos and files become one prompt naming their local copies (with the captions); other media only get a notice. */
-  private async deliverMedia({ session, chatId, threadId, captions, items }: MediaBatch): Promise<void> {
-    if (this.sessions.get(session.connId) !== session) return;
+  private async deliverMedia({ cwd, chatId, threadId, captions, items }: MediaBatch): Promise<void> {
     const save = this.deps.saveFile;
     const files = save ? items.filter(item => item.fileId !== undefined) : [];
     const skipped = [...new Set(items.filter(item => !files.includes(item))
       .map(item => MEDIA_LABELS.find(([field]) => field === item.media)?.[1] ?? "这类消息"))];
     const notices: string[] = [];
     if (skipped.length > 0) notices.push(`${this.label} 暂不支持${skipped.join("、")}，${files.length > 0 ? "已跳过" : "本条未处理"}。`);
+    const limit = new AbortController();
+    const timer = setTimeout(() => limit.abort(new Error("1 分钟内没有下载完")), DOWNLOAD_TIMEOUT_MS);
     const saved = await Promise.allSettled(files.map(file => (file.size ?? 0) > DOWNLOAD_LIMIT_BYTES
       ? Promise.reject(new Error(`文件太大（${(file.size! / 1024 / 1024).toFixed(1)} MB），Telegram 只允许机器人下载 20 MB 以内的文件`))
-      : save!(session.cwd, file.fileId!, file.fileName)));
+      : save!(cwd, file.fileId!, file.fileName, limit.signal)));
+    clearTimeout(timer);
     const lines: string[] = [];
     saved.forEach((result, index) => {
       const file = files[index]!;
@@ -590,7 +606,12 @@ export class BotGateway {
         notices.push(files.length > 1 ? `第${which} ${unit}${kind}下载失败：${reason}` : `${kind}下载失败，本条未处理：${reason}`);
       }
     });
-    if (lines.length > 0) this.push(session, { type: "prompt", text: [...captions, ...lines].filter(Boolean).join("\n") });
+    if (lines.length > 0) {
+      // Collecting and downloading took a while: it goes to whoever serves the topic now.
+      const session = this.sessionForThread(threadId);
+      if (session) this.push(session, { type: "prompt", text: [...captions, ...lines].filter(Boolean).join("\n") });
+      else await this.sayOffline(chatId, threadId);
+    }
     if (notices.length > 0) await this.deps.transport.sendText(chatId, escapeHtml(notices.join("\n")), threadId);
   }
 
@@ -828,6 +849,7 @@ export class BotGateway {
   async prepareRestart(connId: string, claudeSessionId: string): Promise<boolean> {
     const session = this.sessions.get(connId);
     if (!session) return false;
+    session.handed = []; // it took the /restart, and may leave without another poll
     if (!session.pane || session.pid === undefined || !session.modDir || !claudeSessionId || !this.deps.startRestart) {
       await this.noticeTo(session, "无法重启：不在 tmux 中，或缺少会话信息。Claude Code 没有退出。");
       return false;
@@ -836,7 +858,7 @@ export class BotGateway {
     this.deps.startRestart({ pid: session.pid, pane: session.pane, cwd: session.cwd, modDir: session.modDir,
       sessionId: claudeSessionId, ...(argv?.length ? { argv } : {}) });
     this.restarting.add(claudeSessionId);
-    await this.noticeTo(session, "正在重启 Claude Code…");
+    void this.noticeTo(session, "正在重启 Claude Code…").catch(() => undefined); // not awaited, as in open()
     return true;
   }
 }

@@ -49,6 +49,15 @@ let runningTurn: string | undefined
 let modelTapped = false
 /** What the StopFailure hook said about the API error ending the running turn. */
 let apiFailure: string | undefined
+/** Final answers the gateway has not taken: it was down, or had restarted and did not know the session. Oldest first. */
+const unsent: { answer: string; isAborted: boolean; at: number }[] = []
+const UNSENT_LIMIT = 10
+/**
+ * Hands them over. Set from when the gateway accepts this session until it refuses it (directory not enabled):
+ * only then are its answers for Telegram, also those finished while the gateway is away.
+ */
+let handOver: (() => Promise<void>) | undefined
+let handingOver = false
 let promptChain: Promise<unknown> = Promise.resolve()
 let idCounter = 0
 let lastReason: string | undefined
@@ -334,6 +343,19 @@ async function handle($: EngineInterface, event: GatewayEvent) {
   } else $.ui.log(event.text)
 }
 
+/** Give the gateway the answers it has not taken, in order; one it does not take waits for the next registration or answer. */
+async function giveAnswers($: EngineInterface): Promise<void> {
+  if (handingOver) return // that run takes the new ones too
+  handingOver = true
+  while (connected && unsent.length > 0) { // before, the gateway may have no topic for them yet
+    const next = unsent.shift()!
+    const reply = await call($, '/turn-complete', { answer: next.answer, isAborted: next.isAborted, ageMs: Date.now() - next.at }) as
+      { unknown?: true } | undefined
+    if (reply === undefined || reply.unknown) { unsent.unshift(next); break }
+  }
+  handingOver = false
+}
+
 /** Register with the gateway. Says why once when it cannot (not running, not set up, directory taken). */
 async function open($: EngineInterface, cwd: string): Promise<boolean> {
   const pid = Number((await $.process.run(['sh', '-c', 'echo $PPID']).catch(() => undefined))?.stdout.trim())
@@ -351,6 +373,10 @@ async function open($: EngineInterface, cwd: string): Promise<boolean> {
     if (reason !== lastReason && !quiet) $.ui.log(reason)
     lastReason = reason
     connected = false
+    if (result !== undefined) { // refused
+      handOver = undefined
+      unsent.length = 0
+    }
     return false
   }
   if (result?.ok) {
@@ -359,6 +385,8 @@ async function open($: EngineInterface, cwd: string): Promise<boolean> {
   }
   lastReason = undefined
   connected = true
+  handOver = () => giveAnswers($)
+  void handOver()
   return true
 }
 
@@ -420,7 +448,11 @@ export const register: Register = (on) => {
     // A turn an API error ended has no answer: Telegram gets what the terminal shows.
     const failure = e.reason === 'error' ? `⚠️ ${apiFailure ?? '本回合因 API 错误中断，详情见终端。'}` : undefined
     apiFailure = undefined
-    await call($, '/turn-complete', { answer: [e.answer.trim(), failure].filter(Boolean).join('\n\n'), isAborted: e.isAborted })
+    if (!handOver) return result
+    unsent.push({ answer: [e.answer.trim(), failure].filter(Boolean).join('\n\n'), isAborted: e.isAborted, at: Date.now() })
+    if (unsent.length > UNSENT_LIMIT) unsent.shift()
+    // Not with this hook's own `$`: interrupting the hook would cut the call off, and the answer would be sent twice.
+    void handOver()
     return result
   })
 

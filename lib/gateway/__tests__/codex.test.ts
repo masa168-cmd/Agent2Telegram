@@ -47,6 +47,7 @@ function setup(threads: Thread[], enabled = new Set(["/work/a"])) {
   cleanups.push(() => rmSync(dataDir, { recursive: true, force: true }));
   let nextThread = 900;
   const sent: Array<{ text: string; threadId?: number }> = [];
+  let isHeld = false;
   const gateway = new BotGateway({
     dataDir, mode: "thin", agentLabel: "Codex", commands: CODEX_COMMANDS,
     isEnabled: cwd => enabled.has(cwd),
@@ -57,7 +58,11 @@ function setup(threads: Thread[], enabled = new Set(["/work/a"])) {
       return true;
     }) as never,
     transport: {
-      sendText: (async (_chat: number, text: string, threadId?: number) => { sent.push({ text, threadId }); return [{ message_id: 1 }]; }) as never,
+      sendText: (async (_chat: number, text: string, threadId?: number) => {
+        if (isHeld) await new Promise(() => undefined);
+        sent.push({ text, threadId });
+        return [{ message_id: 1 }];
+      }) as never,
       sendChatAction: vi.fn(async () => undefined), sendButtons: vi.fn() as never, editText: vi.fn(), answerCallbackQuery: vi.fn(),
     },
   });
@@ -67,7 +72,9 @@ function setup(threads: Thread[], enabled = new Set(["/work/a"])) {
   cleanups.push(() => { for (const t of threads) gateway.close(`codex:${t.id}`); });
   const say = (text: string, threadId = 900) => gateway.handleUpdate({ update_id: 1, message: { message_id: 5,
     chat: { id: CHAT, type: "supergroup" }, from: { id: USER }, message_thread_id: threadId, text } } as TelegramUpdate);
-  return { gateway, bridge, codex, sent, say, enabled, texts: () => sent.map(s => s.text) };
+  /** From here on Telegram holds every message back (the rate limit). */
+  const holdSends = () => { isHeld = true; };
+  return { gateway, bridge, codex, sent, say, enabled, holdSends, texts: () => sent.map(s => s.text) };
 }
 
 async function until(check: () => boolean, ms = 1_000): Promise<void> {
@@ -106,6 +113,15 @@ describe("CodexBridge", () => {
     await t.bridge.onNotification("item/completed", { threadId: "t1", item: { type: "agentMessage", text: "**已修复**", phase: "final_answer" } });
     await t.bridge.onNotification("turn/completed", { threadId: "t1", turn: { id: "turn1", status: "completed", items: [] } });
     expect(t.texts().at(-1)).toBe("<b>已修复</b>");
+  });
+
+  it("takes messages, and the next threads, while Telegram holds the announcement back", async () => {
+    const t = setup([{ id: "t1", cwd: "/work/a", onDisk: true }, { id: "t2", cwd: "/work/b", onDisk: true }], new Set(["/work/a", "/work/b"]));
+    t.holdSends();
+    await t.bridge.scan();
+    await t.say("first");
+    await t.say("second", 901);
+    await until(() => t.codex.methods().filter(m => m === "turn/start").length === 2);
   });
 
   it("maps /stop, /compact and /usage, and refuses commands Codex lacks", async () => {

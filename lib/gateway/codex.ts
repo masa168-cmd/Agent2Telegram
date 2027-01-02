@@ -186,7 +186,8 @@ export class CodexBridge {
     await this.subscribe(id, tracked);
     const home = homedir();
     const shown = cwd === home || cwd.startsWith(`${home}/`) ? `~${cwd.slice(home.length)}` : cwd;
-    await this.deps.gateway.notice(connId, `Codex 会话已接入。本话题对应目录 ${shown}`).catch(() => undefined);
+    // Not awaited: under Telegram's rate limit this thread's messages, and the next threads, would wait for it.
+    void this.deps.gateway.notice(connId, `Codex 会话已接入。本话题对应目录 ${shown}`).catch(() => undefined);
     void this.pump(id, tracked);
   }
 

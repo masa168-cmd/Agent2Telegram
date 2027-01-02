@@ -197,9 +197,10 @@ export function isNetworkFailure(error: unknown): boolean {
     || /\bfetch failed\b|ECONNRESET|ECONNREFUSED|ETIMEDOUT|ENOTFOUND|EAI_AGAIN|UND_ERR|socket hang up|network(?:\s|_)?error/i.test(text);
 }
 
-function heldNote(ageMs: number): string {
+/** Said above an answer that comes late: why, and how old it is. */
+function lateNote(why: string, ageMs: number): string {
   const minutes = Math.floor(ageMs / 60_000);
-  return `（网络中断，补发${minutes < 1 ? "不到 1 分钟" : ` ${minutes} 分钟`}前的回复）`;
+  return `（${why}，补发${minutes < 1 ? "不到 1 分钟" : ` ${minutes} 分钟`}前的回复）`;
 }
 
 function isThreadGone(error: unknown): boolean {
@@ -233,6 +234,8 @@ export class BotGateway {
   private readonly outbox: HeldAnswer[] = [];
   private outboxTimer?: ReturnType<typeof setTimeout>;
   private flushing?: Promise<void>;
+  /** The last task of each queue (see inTurn). */
+  private readonly queues = new Map<string, Promise<unknown>>();
 
   constructor(private readonly deps: GatewayDeps) {}
 
@@ -241,6 +244,23 @@ export class BotGateway {
   private get label(): string { return this.deps.agentLabel ?? "Claude Code"; }
   private get commands(): readonly MenuCommand[] { return this.deps.commands ?? MENU_COMMANDS; }
   private alive(pid: number): boolean { return (this.deps.isPidAlive ?? defaultPidAlive)(pid); }
+
+  /** Tasks of the same queue run one after another, also when the one before failed. */
+  private inTurn<T>(queue: string, task: () => Promise<T>): Promise<T> {
+    const turn = (this.queues.get(queue) ?? Promise.resolve()).then(task, task);
+    this.queues.set(queue, turn);
+    const done = () => { if (this.queues.get(queue) === turn) this.queues.delete(queue); };
+    turn.then(done, done);
+    return turn;
+  }
+
+  /**
+   * What the gateway itself says while it handles an update: Telegram's rate
+   * limit can hold it back for a minute, and every topic of the Bot would wait.
+   */
+  private inBackground(sending: Promise<unknown>): void {
+    void sending.catch(error => this.deps.log?.(`notice not sent: ${String(error)}`));
+  }
 
   // ── Topics: one per launch directory, kept across restarts ──────────────
 
@@ -261,35 +281,54 @@ export class BotGateway {
     await rename(tmp, this.topicsPath);
   }
 
+  /** Read, change and write in one turn: sessions register at the same moment, and would undo each other's change. */
+  private changeTopics(change: (topics: TopicStore["topics"]) => void): Promise<void> {
+    return this.inTurn("topics", async () => {
+      const store = await this.readTopics();
+      change(store.topics);
+      await this.writeTopics(store);
+    });
+  }
+
+  /** Undefined without a forum group or a paired user: there are no topics then. */
   private topicKey(cwd: string): string | undefined {
     const config = this.deps.getConfig();
-    if (!config.botToken || config.forumChatId === undefined) return undefined;
+    if (!config.botToken || config.forumChatId === undefined || config.allowedUserId === undefined) return undefined;
     return forumTopicKey(botKey(config.botToken), config.forumChatId, cwd);
   }
 
-  /** Find or create the directory's topic. Needs a forum group and a paired user. */
+  private async recordedTopic(key: string | undefined): Promise<number | undefined> {
+    const threadId = key === undefined ? undefined : (await this.readTopics()).topics[key]?.threadId;
+    return typeof threadId === "number" ? threadId : undefined;
+  }
+
+  /** Find or create the directory's topic. */
   private async ensureTopic(session: Session): Promise<number | undefined> {
     const config = this.deps.getConfig();
     const key = this.topicKey(session.cwd);
-    if (!key || config.allowedUserId === undefined) return undefined;
-    const store = await this.readTopics();
-    const known = store.topics[key];
+    if (key === undefined) return undefined;
+    const record = (threadId: number) => this.changeTopics(topics => {
+      topics[key] = { threadId, cwd: session.cwd, updatedAt: new Date(this.now()).toISOString() };
+    });
+    const known = await this.recordedTopic(key);
     const legacy = session.legacyThreadId !== undefined && Number.isSafeInteger(session.legacyThreadId)
       && session.legacyThreadId > 0 ? session.legacyThreadId : undefined;
-    const candidate = known && typeof known.threadId === "number" ? known.threadId : legacy;
+    const candidate = known ?? legacy;
     if (candidate !== undefined && await this.topicExists(config.forumChatId!, candidate)) {
-      if (known?.threadId !== candidate) {
-        store.topics[key] = { threadId: candidate, cwd: session.cwd, updatedAt: new Date(this.now()).toISOString() };
-        await this.writeTopics(store);
-      }
-      return (session.threadId = candidate);
+      if (known !== candidate) await record(candidate);
+      return (session.threadId ??= candidate); // an answer may have moved it to a new topic meanwhile
     }
-    const name = forumTopicName(session.cwd);
-    const created = await this.deps.api<{ message_thread_id: number }>("createForumTopic", { chat_id: config.forumChatId, name });
-    store.topics[key] = { threadId: created.message_thread_id, cwd: session.cwd, updatedAt: new Date(this.now()).toISOString() };
-    await this.writeTopics(store);
-    this.push(session, { type: "log", text: `Telegram 话题已创建：${name}` });
-    return (session.threadId = created.message_thread_id);
+    // In turn: who comes while the topic is being made (the client registered again, an answer found the
+    // old one deleted) takes the new one instead of making another.
+    return this.inTurn(key, async () => {
+      const made = await this.recordedTopic(key);
+      if (made !== undefined && made !== candidate) return (session.threadId = made);
+      const name = forumTopicName(session.cwd);
+      const created = await this.deps.api<{ message_thread_id: number }>("createForumTopic", { chat_id: config.forumChatId, name });
+      await record(created.message_thread_id);
+      this.push(session, { type: "log", text: `Telegram 话题已创建：${name}` });
+      return (session.threadId = created.message_thread_id);
+    });
   }
 
   /**
@@ -306,13 +345,12 @@ export class BotGateway {
     return true;
   }
 
-  private async forgetTopic(session: Session): Promise<void> {
+  /** Telegram says the topic `threadId` is gone; the check at registering may have made a new one by now. */
+  private async forgetTopic(session: Session, threadId: number): Promise<void> {
     const key = this.topicKey(session.cwd);
-    session.threadId = undefined;
-    if (!key) return;
-    const store = await this.readTopics();
-    delete store.topics[key];
-    await this.writeTopics(store);
+    if (session.threadId === threadId) session.threadId = undefined;
+    if (key === undefined) return;
+    await this.changeTopics(topics => { if (topics[key]?.threadId === threadId) delete topics[key]; });
   }
 
   private async topicCwd(threadId: number): Promise<string | undefined> {
@@ -354,21 +392,28 @@ export class BotGateway {
     this.sessions.set(request.connId, session);
 
     const notices: string[] = [];
-    const config = this.deps.getConfig();
-    if (config.allowedUserId === undefined) notices.push(NO_USER_TEXT);
-    try {
-      await this.ensureTopic(session);
-    } catch (error) {
+    if (this.deps.getConfig().allowedUserId === undefined) notices.push(NO_USER_TEXT);
+    // From here on it is served in the recorded topic. Whether that one still exists, Telegram can take a while
+    // to say: after a gateway restart it answers the checks of many sessions a few at a time. Claude Code goes
+    // on meanwhile; Pi and Codex use the topic as soon as this returns, so they wait.
+    session.threadId ??= await this.recordedTopic(this.topicKey(cwd));
+    const waits = this.rich || !request.claudeSessionId || session.threadId === undefined;
+    const checked = this.ensureTopic(session).catch(error => {
       session.threadId = undefined;
-      notices.push(`Telegram 话题创建失败：${String(error)}`);
-    }
-    // Not awaited: Telegram's rate limit can hold a notice longer than Claude Code waits for this reply (30 s).
-    if (request.claudeSessionId && this.restarting.delete(request.claudeSessionId)) {
-      void this.noticeTo(session, "Claude Code 已重启，对话已接上。").catch(() => undefined);
-    } else if (!this.rich && request.claudeSessionId && this.announced.get(cwd) !== request.claudeSessionId) {
+      this.announced.delete(cwd);
+      const text = `Telegram 话题创建失败：${String(error)}`;
+      if (waits) notices.push(text);
+      else this.push(session, { type: "log", text });
+    });
+    if (waits) await checked;
+    let notice = "";
+    if (request.claudeSessionId && this.restarting.delete(request.claudeSessionId)) notice = "Claude Code 已重启，对话已接上。";
+    else if (!this.rich && request.claudeSessionId && this.announced.get(cwd) !== request.claudeSessionId) {
       // Pi (rich) posts its own divider; Codex says it in codex.ts.
-      void this.noticeTo(session, `${this.label} 会话已接入。本话题对应目录 ${shownDir(cwd)}`).catch(() => undefined);
+      notice = `${this.label} 会话已接入。本话题对应目录 ${shownDir(cwd)}`;
     }
+    // Not awaited: Telegram's rate limit can hold it longer than Claude Code waits for this reply (30 s).
+    if (notice) void checked.then(() => this.noticeTo(session, notice)).catch(() => undefined);
     if (!this.rich && request.claudeSessionId && session.threadId !== undefined) this.announced.set(cwd, request.claudeSessionId);
     return { ok: true, ...(session.threadId === undefined ? {} : { threadId: session.threadId }), notices,
       ...(this.rich ? { handover: true } : {}) };
@@ -484,7 +529,7 @@ export class BotGateway {
       void this.noticeTo(session, `${this.label} 会话已断开，有 ${unread} 条消息没有处理，请重新发送。`).catch(() => undefined);
     }
     for (const [id, entry] of this.pending) {
-      if (entry.connId === session.connId) void this.resolveElsewhere(id).catch(() => undefined);
+      if (entry.connId === session.connId) this.resolveElsewhere(id);
     }
   }
 
@@ -503,7 +548,7 @@ export class BotGateway {
   async handleUpdate(update: TelegramUpdate): Promise<void> {
     if (this.rich && await this.handleRichUpdate(update)) return;
     if (update.callback_query) {
-      await this.handleCallback(update.callback_query);
+      this.handleCallback(update.callback_query);
       return;
     }
     const message = update.message;
@@ -514,7 +559,7 @@ export class BotGateway {
 
     if (message.chat.type === "private") {
       // Only the configured user gets a pointer to the group; others are ignored.
-      if (userId !== undefined && userId === config.allowedUserId) await this.deps.transport.sendText(chatId, PRIVATE_CHAT_TEXT);
+      if (userId !== undefined && userId === config.allowedUserId) this.inBackground(this.deps.transport.sendText(chatId, PRIVATE_CHAT_TEXT));
       return;
     }
 
@@ -534,26 +579,26 @@ export class BotGateway {
     }
     for (const [id, entry] of this.pending) {
       if (entry.connId === session.connId && entry.awaitingText && !entry.done && !text.startsWith("/")) {
-        await this.settle(id, entry, text);
+        this.settle(id, entry, text);
         return;
       }
     }
     const command = text.match(/^\/([A-Za-z0-9_]+)(?:@\w+)?(?:\s|$)/)?.[1];
     if (command !== undefined && !this.commands.some(c => c.command === command)) {
-      await this.deps.transport.sendText(chatId, `暂不支持这个命令。可用：${this.commands.map(c => `/${c.command}`).join(" ")}`, threadId);
+      this.inBackground(this.deps.transport.sendText(chatId, `暂不支持这个命令。可用：${this.commands.map(c => `/${c.command}`).join(" ")}`, threadId));
     } else if (command === "stop") this.push(session, { type: "abort" });
     else if (SESSION_COMMANDS.has(command ?? "")) this.push(session, { type: "command", name: command as ClaudeMenuCommand });
     else if (command === "usage") this.push(session, { type: "usage" });
     else if (command === "restart") {
       if (session.pane && session.pid !== undefined) this.push(session, { type: "restart" });
-      else await this.deps.transport.sendText(chatId, RESTART_NEEDS_TMUX_TEXT, threadId);
+      else this.inBackground(this.deps.transport.sendText(chatId, RESTART_NEEDS_TMUX_TEXT, threadId));
     } else this.push(session, { type: "prompt", text });
   }
 
   /** Nobody serves this topic: say so, when it is the topic of a directory. */
   private async sayOffline(chatId: number, threadId: number): Promise<void> {
     const cwd = await this.topicCwd(threadId);
-    if (cwd) await this.deps.transport.sendText(chatId, escapeHtml(`目录 ${cwd} 现在没有在线的 ${this.label} 会话，本条未处理。`), threadId);
+    if (cwd) this.inBackground(this.deps.transport.sendText(chatId, escapeHtml(`目录 ${cwd} 现在没有在线的 ${this.label} 会话，本条未处理。`), threadId));
   }
 
   /** One message, or one item of an album: an album is collected first and handled as one message. */
@@ -612,7 +657,7 @@ export class BotGateway {
       if (session) this.push(session, { type: "prompt", text: [...captions, ...lines].filter(Boolean).join("\n") });
       else await this.sayOffline(chatId, threadId);
     }
-    if (notices.length > 0) await this.deps.transport.sendText(chatId, escapeHtml(notices.join("\n")), threadId);
+    if (notices.length > 0) this.inBackground(this.deps.transport.sendText(chatId, escapeHtml(notices.join("\n")), threadId));
   }
 
   /**
@@ -633,8 +678,8 @@ export class BotGateway {
     if (!session) {
       const cwd = threadId === undefined ? undefined : await this.topicCwd(threadId);
       const text = `目录 ${cwd} 现在没有在线的 ${this.label} 会话，本条未处理。`;
-      if (query) await this.deps.transport.answerCallbackQuery(query.id, cwd ? text.slice(0, 180) : "已过期");
-      else if (cwd) await this.deps.transport.sendText(config.forumChatId!, escapeHtml(text), threadId);
+      if (query) this.inBackground(this.deps.transport.answerCallbackQuery(query.id, cwd ? text.slice(0, 180) : "已过期"));
+      else if (cwd) this.inBackground(this.deps.transport.sendText(config.forumChatId!, escapeHtml(text), threadId));
       return true;
     }
     // Telegram can omit the thread on callbacks: restore it from the session's own message.
@@ -682,16 +727,38 @@ export class BotGateway {
     session.typing = undefined;
   }
 
-  async turnCompleted(connId: string, answer: string, isAborted: boolean): Promise<void> {
+  /**
+   * `/turn-complete`: take a finished answer over from Claude Code, which keeps it and brings it again after
+   * the next registration unless told `{}`. So that comes within `timeoutMs`, also while Telegram holds the
+   * message back, and for a refused answer too: another try would be refused as well.
+   */
+  async takeAnswer(connId: string, answer: string, isAborted: boolean, ageMs: number, timeoutMs: number): Promise<{ unknown?: true }> {
+    if (!this.sessions.has(connId)) return { unknown: true };
+    const sending = this.turnCompleted(connId, answer, isAborted, ageMs)
+      .catch(error => this.deps.log?.(`answer not sent: ${String(error)}`));
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    await Promise.race([sending, new Promise(done => { timer = setTimeout(done, timeoutMs); })]);
+    clearTimeout(timer);
+    return {};
+  }
+
+  /** `ageMs`: how long ago the turn ended, when its answer had to wait for the gateway. */
+  async turnCompleted(connId: string, answer: string, isAborted: boolean, ageMs = 0): Promise<void> {
     const session = this.sessions.get(connId);
     if (!session) return;
     this.stopTyping(session);
+    const text = answer.trim() || (isAborted ? "（已中断）" : "（本回合没有文字回复）");
+    // In turn: of two answers that Telegram's rate limit holds back, either could go first.
+    await this.inTurn(`answers ${connId}`, () => this.deliver(session, text, ageMs));
+  }
+
+  private async deliver(session: Session, text: string, ageMs: number): Promise<void> {
     const config = this.deps.getConfig();
     if (session.threadId === undefined || config.forumChatId === undefined) return;
-    const text = answer.trim() || (isAborted ? "（已中断）" : "（本回合没有文字回复）");
     const html = markdownToTelegramHtml(text);
     const rich = richMarkdownForTables(text);
-    const held: HeldAnswer = { chatId: config.forumChatId, threadId: session.threadId, html, rich, at: this.now() };
+    const held: HeldAnswer = { chatId: config.forumChatId, threadId: session.threadId, html, rich, at: this.now() - ageMs };
+    const note = ageMs < 60_000 ? undefined : lateNote("网关中断", ageMs);
     // Answers still waiting go first, so the topic keeps their order.
     if (this.outbox.length > 0) {
       this.hold(held);
@@ -699,15 +766,20 @@ export class BotGateway {
       return;
     }
     try {
-      await this.deps.transport.sendText(config.forumChatId, html, session.threadId, undefined, rich);
+      await this.send(held, note);
     } catch (error) {
       if (isNetworkFailure(error)) { this.hold(held); return; }
       if (!isThreadGone(error)) throw error;
       // The topic was deleted in Telegram: make a new one and send there once.
-      await this.forgetTopic(session);
-      const threadId = await this.ensureTopic(session);
-      if (threadId !== undefined) await this.deps.transport.sendText(config.forumChatId, html, threadId, undefined, rich);
+      await this.forgetTopic(session, held.threadId);
+      const threadId = session.threadId ?? await this.ensureTopic(session);
+      if (threadId !== undefined) await this.send({ ...held, threadId }, note);
     }
+  }
+
+  private send({ chatId, threadId, html, rich }: HeldAnswer, note?: string): Promise<unknown> {
+    return this.deps.transport.sendText(chatId, note ? `${escapeHtml(note)}\n${html}` : html, threadId, undefined,
+      note && rich ? `${note}\n\n${rich}` : rich);
   }
 
   private hold(answer: HeldAnswer): void {
@@ -742,9 +814,7 @@ export class BotGateway {
     while (this.outbox.length > 0) {
       const answer = this.outbox[0]!;
       try {
-        const note = heldNote(this.now() - answer.at);
-        await this.deps.transport.sendText(answer.chatId, `${escapeHtml(note)}\n${answer.html}`, answer.threadId, undefined,
-          answer.rich && `${note}\n\n${answer.rich}`);
+        await this.send(answer, lateNote("网络中断", this.now() - answer.at));
         sent += 1;
       } catch (error) {
         if (isNetworkFailure(error)) break;
@@ -791,49 +861,51 @@ export class BotGateway {
     });
   }
 
+  /** Change what a question's message says. Nobody waits for it, and a later change never comes first. */
+  private editCard(id: string, entry: Pending, html: string): void {
+    const chatId = this.deps.getConfig().forumChatId;
+    if (chatId === undefined) return;
+    this.inBackground(this.inTurn(`card ${id}`, () =>
+      this.deps.transport.editText(chatId, entry.messageId, `<b>${escapeHtml(entry.title)}</b>\n${html}`)));
+  }
+
   /** The terminal answered first (or the call went away): take the buttons back. */
-  async resolveElsewhere(id: string): Promise<void> {
+  resolveElsewhere(id: string): void {
     const entry = this.pending.get(id);
     if (!entry) return;
     this.pending.delete(id);
     entry.done = true;
     for (const waiter of entry.waiters.splice(0)) waiter({ cancelled: true });
-    const config = this.deps.getConfig();
-    if (config.forumChatId === undefined || entry.answer !== undefined) return;
-    await this.deps.transport.editText(config.forumChatId, entry.messageId, `<b>${escapeHtml(entry.title)}</b>\n已在终端处理。`);
+    if (entry.answer === undefined) this.editCard(id, entry, "已在终端处理。");
   }
 
-  private async handleCallback(query: NonNullable<TelegramUpdate["callback_query"]>): Promise<void> {
+  private handleCallback(query: NonNullable<TelegramUpdate["callback_query"]>): void {
     const config = this.deps.getConfig();
     const match = query.data?.match(/^p:([\w-]{1,40}):(\d+)$/);
     if (!match) return;
     if (query.from?.id === undefined || query.from.id !== config.allowedUserId || query.message?.chat?.id !== config.forumChatId) {
-      await this.deps.transport.answerCallbackQuery(query.id);
+      this.inBackground(this.deps.transport.answerCallbackQuery(query.id));
       return;
     }
     const entry = this.pending.get(match[1]!);
     const label = entry?.labels[Number(match[2])];
     if (!entry || entry.done || entry.answer !== undefined || label === undefined) {
-      await this.deps.transport.answerCallbackQuery(query.id, "已处理");
+      this.inBackground(this.deps.transport.answerCallbackQuery(query.id, "已处理"));
       return;
     }
-    await this.deps.transport.answerCallbackQuery(query.id, label);
+    this.inBackground(this.deps.transport.answerCallbackQuery(query.id, label));
     if (label === entry.textLabel) {
       entry.awaitingText = true;
-      await this.deps.transport.editText(config.forumChatId!, entry.messageId,
-        `<b>${escapeHtml(entry.title)}</b>\n请直接在话题里发送你的回答。`);
+      this.editCard(match[1]!, entry, "请直接在话题里发送你的回答。");
       return;
     }
-    await this.settle(match[1]!, entry, label);
+    this.settle(match[1]!, entry, label);
   }
 
-  private async settle(id: string, entry: Pending, answer: string): Promise<void> {
+  private settle(id: string, entry: Pending, answer: string): void {
     entry.answer = answer;
     entry.awaitingText = false;
-    const config = this.deps.getConfig();
-    if (config.forumChatId !== undefined) {
-      await this.deps.transport.editText(config.forumChatId, entry.messageId, `<b>${escapeHtml(entry.title)}</b>\n→ ${escapeHtml(answer)}`);
-    }
+    this.editCard(id, entry, `→ ${escapeHtml(answer)}`);
     if (entry.waiters.length > 0) {
       this.pending.delete(id);
       for (const waiter of entry.waiters.splice(0)) waiter({ answer });

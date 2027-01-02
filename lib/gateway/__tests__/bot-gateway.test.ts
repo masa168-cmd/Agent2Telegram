@@ -46,8 +46,10 @@ function setup(initial: TelegramConfig = { botToken: TOKEN, forumChatId: CHAT, a
   const editText = vi.fn(async (_chatId: number, _messageId: number, _text: string) => undefined);
   const answerCallbackQuery = vi.fn(async (_id: string, _text?: string) => undefined);
   const startRestart = vi.fn();
+  const logged: string[] = [];
   const gateway = new BotGateway({
     dataDir,
+    log: text => { logged.push(text); },
     getConfig: () => config,
     api: api as never,
     transport: { sendText: sendText as never, sendChatAction, sendButtons: sendButtons as never, editText, answerCallbackQuery },
@@ -60,7 +62,7 @@ function setup(initial: TelegramConfig = { botToken: TOKEN, forumChatId: CHAT, a
     ...(options.saveFile ? { saveFile: options.saveFile } : {}),
     typingIntervalMs: 1_000,
   });
-  return { gateway, dataDir, sent, buttons, api, sendText, sendChatAction, editText, answerCallbackQuery, startRestart,
+  return { gateway, dataDir, sent, buttons, logged, api, sendText, sendChatAction, editText, answerCallbackQuery, startRestart,
     getConfig: () => config, setReopenError: (text: string | undefined) => { reopenError = text; } };
 }
 
@@ -79,6 +81,15 @@ const PHOTO = { photo: [{ file_id: "small", file_size: 100 }, { file_id: "large"
 function tap(data: string, from = USER): TelegramUpdate {
   return { update_id: 3, callback_query: { id: "cb1", data, from: { id: from },
     message: { message_id: 501, chat: { id: CHAT, type: "supergroup" } } } } as TelegramUpdate;
+}
+
+/** Holds the next call of a mock back until `release()`, which answers it with `result` (an Error: fails it). */
+function holdNext(mock: { mockImplementationOnce(fn: never): unknown }, result?: unknown) {
+  let release: (() => void) | undefined;
+  mock.mockImplementationOnce((() => new Promise((done, fail) => {
+    release = () => result instanceof Error ? fail(result) : done(result);
+  })) as never);
+  return { started: () => vi.waitFor(() => expect(release).toBeDefined()), release: () => release!() };
 }
 
 async function events(gateway: BotGateway, connId: string): Promise<GatewayEvent[]> {
@@ -130,6 +141,38 @@ describe("BotGateway sessions and topics", () => {
     t.setReopenError("fetch failed");
     expect(await t.gateway.open({ connId: "b", cwd: "/work/alpha" })).toMatchObject({ ok: true, threadId: 77 });
     expect(t.api.mock.calls.filter(c => c[0] === "createForumTopic")).toHaveLength(1);
+  });
+
+  it("remembers the topic of every directory when several new ones register at the same moment", async () => {
+    const t = setup();
+    const cwds = Array.from({ length: 8 }, (_, i) => `/work/new${i}`);
+    const register = (gateway: BotGateway) => Promise.all(cwds.map(cwd => gateway.open({ connId: cwd, cwd })));
+    const opened = await register(t.gateway);
+    expect(opened.map(reply => reply.ok && reply.notices)).toEqual(cwds.map(() => []));
+    const restarted = setup(undefined, { dataDir: t.dataDir });
+    expect((await register(restarted.gateway)).map(reply => reply.ok && reply.threadId))
+      .toEqual(opened.map(reply => reply.ok && reply.threadId));
+    expect(restarted.api.mock.calls.map(c => c[0])).not.toContain("createForumTopic");
+  });
+
+  it("makes one topic for a new directory that registers again and again before Telegram has answered", async () => {
+    const t = setup();
+    const refused = holdNext(t.api, new Error("Too Many Requests: retry after 5"));
+    const creating = holdNext(t.api, { message_thread_id: 50 });
+    const open = () => t.gateway.open({ connId: "a", cwd: "/work/alpha", pid: 100, claudeSessionId: "s1" });
+    const first = open();
+    await refused.started();
+    const second = open(); // Claude Code waits 30 s for an answer
+    await new Promise(done => setTimeout(done, 20));
+    refused.release();
+    expect(await first).toMatchObject({ ok: true, notices: [expect.stringContaining("Too Many Requests")] });
+    await creating.started();
+    const third = open();
+    await new Promise(done => setTimeout(done, 20));
+    creating.release();
+    expect(await second).toMatchObject({ ok: true, threadId: 50 });
+    expect(await third).toMatchObject({ ok: true, threadId: 50 });
+    expect(t.api.mock.calls.filter(c => c[0] === "createForumTopic")).toHaveLength(2);
   });
 
   it("says how to set the user ID and makes no topic while none is set", async () => {
@@ -199,10 +242,10 @@ describe("BotGateway sessions and topics", () => {
     // A new session in the directory (exit and start again) is announced.
     t.gateway.close("a2");
     await t.gateway.open({ connId: "b", cwd: "/work/alpha", pid: 200, claudeSessionId: "s2" });
-    expect(announced()).toHaveLength(2);
+    await vi.waitFor(() => expect(announced()).toHaveLength(2));
     // Directories under home read as ~/…
     await t.gateway.open({ connId: "c", cwd: join(homedir(), "proj"), pid: 300, claudeSessionId: "s3" });
-    expect(announced().at(-1)?.text).toBe("Claude Code 会话已接入。本话题对应目录 ~/proj");
+    expect(announced().map(m => m.text.split(" ").at(-1))).toEqual(["/work/alpha", "/work/alpha", "~/proj"]);
   });
 
   it("does not keep Claude Code waiting for a notice that Telegram holds back", async () => {
@@ -214,8 +257,8 @@ describe("BotGateway sessions and topics", () => {
     expect(await open("a", 100)).toMatchObject({ ok: true, threadId: 77 }); // registers again meanwhile: nothing new to say
     expect(await t.gateway.prepareRestart("a", "s1")).toBe(true);
     expect(await open("b", 200)).toMatchObject({ ok: true, threadId: 77 });
-    expect(t.sendText.mock.calls.map(call => call[1])).toEqual([
-      "Claude Code 会话已接入。本话题对应目录 /work/alpha", "正在重启 Claude Code…", "Claude Code 已重启，对话已接上。"]);
+    await vi.waitFor(() => expect(t.sendText.mock.calls.map(call => call[1])).toEqual([
+      "Claude Code 会话已接入。本话题对应目录 /work/alpha", "正在重启 Claude Code…", "Claude Code 已重启，对话已接上。"]));
   });
 
   it("does not announce Pi (rich) or sessions without a Claude session id (Codex)", async () => {
@@ -282,6 +325,113 @@ describe("BotGateway sessions and topics", () => {
     t.gateway.reap();
     expect(t.gateway.sessionCount).toBe(0);
     expect(await t.gateway.poll("a", 0)).toEqual({ unknown: true });
+  });
+});
+
+describe("BotGateway after a restart, while Telegram checks the recorded topics", () => {
+  const GONE = new Error("Bad Request: TOPIC_ID_INVALID");
+  const welcome = "Claude Code 会话已接入。本话题对应目录 /work/alpha";
+
+  /** A new gateway over the records of an old one: /work/alpha has topic 77. */
+  async function restarted(options: Parameters<typeof setup>[1] = {}) {
+    const before = setup();
+    await before.gateway.open({ connId: "a", cwd: "/work/alpha" });
+    const t = setup(undefined, { ...options, dataDir: before.dataDir });
+    const open = () => t.gateway.open({ connId: "b", cwd: "/work/alpha", pid: 100, claudeSessionId: "s1" });
+    const created = () => t.api.mock.calls.filter(c => c[0] === "createForumTopic").length;
+    return { ...t, open, created };
+  }
+
+  it("takes Claude Code back at once: messages and answers go through before the check is answered", async () => {
+    const t = await restarted();
+    const check = holdNext(t.api, true);
+    expect(await t.open()).toMatchObject({ ok: true, threadId: 77, notices: [] });
+    await t.gateway.handleUpdate(topicMessage("right after the restart"));
+    expect(await events(t.gateway, "b")).toEqual([{ type: "prompt", text: "right after the restart" }]);
+    await t.gateway.turnCompleted("b", "done", false);
+    expect(t.sent).toEqual([{ chatId: CHAT, text: "done", threadId: 77 }]);
+    await check.started();
+    check.release();
+    await vi.waitFor(() => expect(t.sent.at(-1)).toEqual({ chatId: CHAT, text: welcome, threadId: 77 }));
+  });
+
+  it.each([["Pi", true], ["Codex", false]])("keeps what comes in for %s, which waits for the check", async (_agent, rich) => {
+    const t = await restarted({ rich });
+    const check = holdNext(t.api, true);
+    const opening = t.gateway.open({ connId: "b", cwd: "/work/alpha" });
+    await check.started();
+    await t.gateway.handleUpdate(topicMessage("meanwhile"));
+    check.release();
+    expect(await opening).toMatchObject({ ok: true, threadId: 77 });
+    expect(await events(t.gateway, "b")).toHaveLength(1);
+    expect(t.sent).toEqual([]);
+  });
+
+  it("moves Claude Code to a new topic when the recorded one was deleted", async () => {
+    const t = await restarted();
+    t.api.mockRejectedValueOnce(GONE).mockResolvedValueOnce({ message_thread_id: 90 });
+    expect(await t.open()).toMatchObject({ ok: true, threadId: 77 });
+    await vi.waitFor(() => expect(t.sent).toEqual([{ chatId: CHAT, text: welcome, threadId: 90 }]));
+    await t.gateway.handleUpdate(topicMessage("over here", 90));
+    expect(await t.gateway.poll("b", 0)).toEqual({ events: [
+      { type: "log", text: "Telegram 话题已创建：/work/alpha" }, { type: "prompt", text: "over here" }] });
+  });
+
+  it.each([GONE, new Error("Too Many Requests: retry after 5")])(
+    "makes one new topic when an answer finds the old one deleted before the check ends with %s", async (outcome) => {
+    const t = await restarted();
+    const check = holdNext(t.api, outcome);
+    t.api.mockResolvedValueOnce({ message_thread_id: 90 });
+    t.sendText.mockRejectedValueOnce(new Error("Bad Request: message thread not found"));
+    await t.open();
+    await check.started();
+    await t.gateway.turnCompleted("b", "done", false);
+    check.release();
+    await vi.waitFor(() => expect(t.sent).toEqual([
+      { chatId: CHAT, text: "done", threadId: 90 }, { chatId: CHAT, text: welcome, threadId: 90 }]));
+    expect(t.created()).toBe(1);
+  });
+
+  it("makes one new topic when an answer comes while the check is making it", async () => {
+    const t = await restarted();
+    t.api.mockRejectedValueOnce(GONE);
+    const creating = holdNext(t.api, { message_thread_id: 90 });
+    t.sendText.mockRejectedValueOnce(new Error("Bad Request: message thread not found"));
+    await t.open();
+    await creating.started();
+    const answering = t.gateway.turnCompleted("b", "done", false);
+    await new Promise(done => setTimeout(done, 20));
+    creating.release();
+    await answering;
+    expect(t.sent).toContainEqual({ chatId: CHAT, text: "done", threadId: 90 });
+    expect(t.created()).toBe(1);
+  });
+
+  it("stays in the new topic when an answer learns of the deletion after the check has made it", async () => {
+    const t = await restarted();
+    t.api.mockRejectedValueOnce(GONE).mockResolvedValueOnce({ message_thread_id: 90 });
+    const sending = holdNext(t.sendText, new Error("Bad Request: message thread not found"));
+    await t.open();
+    const answering = t.gateway.turnCompleted("b", "done", false);
+    await vi.waitFor(() => expect(t.sent).toEqual([{ chatId: CHAT, text: welcome, threadId: 90 }]));
+    const calls = t.api.mock.calls.length;
+    sending.release();
+    await answering;
+    expect(t.sent.at(-1)).toEqual({ chatId: CHAT, text: "done", threadId: 90 });
+    expect(t.api.mock.calls.length).toBe(calls); // neither another topic nor another check, during which messages would be refused
+    const { topics } = JSON.parse(readFileSync(join(t.dataDir, "runtime", "topics.json"), "utf8"));
+    expect(Object.values(topics)).toMatchObject([{ threadId: 90 }]);
+  });
+
+  it("says in the terminal when no new topic can be made, and tries again at the next registration", async () => {
+    const t = await restarted();
+    t.api.mockRejectedValueOnce(GONE).mockRejectedValueOnce(new Error("Bad Request: not enough rights"));
+    expect(await t.open()).toMatchObject({ ok: true, threadId: 77, notices: [] });
+    await vi.waitFor(() => expect(t.gateway.listSessions()).toEqual([{ cwd: "/work/alpha", sessionId: "s1", pid: 100 }]));
+    expect(await t.gateway.poll("b", 0)).toEqual({ events: [{ type: "log", text: expect.stringContaining("not enough rights") }] });
+    t.api.mockRejectedValueOnce(GONE).mockResolvedValueOnce({ message_thread_id: 90 });
+    await t.open();
+    await vi.waitFor(() => expect(t.sent).toEqual([{ chatId: CHAT, text: welcome, threadId: 90 }]));
   });
 });
 
@@ -533,9 +683,66 @@ describe("BotGateway commands", () => {
       argv: ["/usr/bin/claude", "--permission-mode", "auto"] });
     expect(t.sent.at(-1)?.text).toContain("正在重启");
     await t.gateway.open({ connId: "b2", cwd: "/work/beta", pid: 201, pane: "%3", modDir: "/m", claudeSessionId: "s9" });
-    expect(t.sent.at(-1)?.text).toContain("已重启");
+    await vi.waitFor(() => expect(t.sent.at(-1)?.text).toContain("已重启"));
     // Only the first open of s9 was announced; the restart says "restarted" instead.
     expect(t.sent.filter(m => m.text.includes("会话已接入"))).toHaveLength(1);
+  });
+});
+
+describe("BotGateway while Telegram holds its own messages back (rate limit)", () => {
+  /** /work/alpha (77) is online, /work/beta (78) is not; from here on Telegram answers nothing the gateway sends. */
+  async function limited(options: Parameters<typeof setup>[1] = {}) {
+    const t = setup(undefined, options);
+    await t.gateway.open({ connId: "a", cwd: "/work/alpha" });
+    await t.gateway.open({ connId: "b", cwd: "/work/beta" });
+    t.gateway.close("b");
+    for (const send of [t.sendText, t.editText, t.answerCallbackQuery]) {
+      send.mockImplementation((() => new Promise(() => undefined)) as never);
+    }
+    return t;
+  }
+
+  it("goes on with the next update after every kind of notice", async () => {
+    const t = await limited({ saveFile: async () => { throw new Error("404"); } });
+    const privately = { update_id: 2, message: { message_id: 1, chat: { id: USER, type: "private" }, from: { id: USER }, text: "hi" } };
+    for (const update of [privately as TelegramUpdate, topicMessage("anyone?", 78), topicMessage("/nonsense"), topicMessage("/restart"),
+      mediaMessage(PHOTO), mediaMessage({ voice: { file_id: "v" } }), tap("p:gone:0"), tap("p:gone:0", 999)]) {
+      await t.gateway.handleUpdate(update);
+    }
+    await t.gateway.handleUpdate(topicMessage("for alpha"));
+    expect(await events(t.gateway, "a")).toEqual([{ type: "prompt", text: "for alpha" }]);
+    expect(t.sendText).toHaveBeenCalledTimes(6);
+    expect(t.answerCallbackQuery).toHaveBeenCalledTimes(2);
+  });
+
+  it("goes on for Pi too: a topic without a session, a stale button", async () => {
+    const t = await limited({ rich: true });
+    for (const update of [topicMessage("anyone?", 78), tap("x:1")]) await t.gateway.handleUpdate(update);
+    await t.gateway.handleUpdate(topicMessage("for alpha"));
+    expect(await events(t.gateway, "a")).toHaveLength(1);
+    expect(t.sendText).toHaveBeenCalledTimes(1);
+    expect(t.answerCallbackQuery).toHaveBeenCalledTimes(1);
+  });
+
+  it("gives Claude a tapped or typed answer at once, and edits the card in order", async () => {
+    const t = await limited();
+    await t.gateway.openPrompt("a", "p1", "Q", "", ["是", "✏️ 自定义输入"], "✏️ 自定义输入");
+    const waiting = t.gateway.wait("p1", 10_000);
+    const edit = holdNext(t.editText);
+    await t.gateway.handleUpdate(tap("p:p1:1"));
+    await t.gateway.handleUpdate(topicMessage("看情况再说"));
+    expect(await waiting).toEqual({ answer: "看情况再说" });
+    expect(t.editText).toHaveBeenCalledTimes(1);
+    edit.release();
+    await vi.waitFor(() => expect(t.editText.mock.calls.map(call => call[2])).toEqual([
+      expect.stringContaining("请直接在话题里发送你的回答"), expect.stringContaining("→ 看情况再说")]));
+  });
+
+  it("logs a notice that Telegram refuses", async () => {
+    const t = await limited();
+    t.sendText.mockRejectedValueOnce(new Error("Bad Request: chat not found"));
+    await t.gateway.handleUpdate(topicMessage("/nonsense"));
+    await vi.waitFor(() => expect(t.logged).toEqual([expect.stringContaining("chat not found")]));
   });
 });
 
@@ -568,6 +775,19 @@ describe("BotGateway answers", () => {
     expect(t.sent).toEqual([{ chatId: CHAT, text: "hello", threadId: 78 }]);
     await t.gateway.handleUpdate(topicMessage("again", 78));
     expect(await events(t.gateway, "a")).toEqual([{ type: "prompt", text: "again" }]);
+  });
+
+  it("sends the next answer to the new topic too when it comes while that one is being made", async () => {
+    const t = setup();
+    await t.gateway.open({ connId: "a", cwd: "/work/alpha" });
+    t.sendText.mockRejectedValueOnce(new Error("Bad Request: message thread not found"));
+    const creating = holdNext(t.api, { message_thread_id: 90 });
+    const answers = [t.gateway.turnCompleted("a", "one", false)];
+    await creating.started();
+    answers.push(t.gateway.turnCompleted("a", "two", false));
+    creating.release();
+    await Promise.all(answers);
+    expect(t.sent).toEqual([{ chatId: CHAT, text: "one", threadId: 90 }, { chatId: CHAT, text: "two", threadId: 90 }]);
   });
 
   it("sends an answer with a table as a Rich Message too, also when it was held back; others as HTML only", async () => {
@@ -660,6 +880,65 @@ describe("BotGateway answers", () => {
     expect(t.sent).toHaveLength(50);
     expect(t.sent[0]?.text.endsWith("\nn2")).toBe(true);
     expect(t.sent[49]?.text.endsWith("\nn51")).toBe(true);
+  });
+});
+
+describe("BotGateway taking over finished answers (/turn-complete)", () => {
+  it("says so when it does not know the session, which brings the answer again once it is registered", async () => {
+    const t = setup();
+    expect(await t.gateway.takeAnswer("a", "done", false, 0, 1_000)).toEqual({ unknown: true });
+    await t.gateway.open({ connId: "a", cwd: "/work/alpha" });
+    expect(await t.gateway.takeAnswer("a", "done", false, 59_999, 1_000)).toEqual({});
+    expect(t.sent).toEqual([{ chatId: CHAT, text: "done", threadId: 77 }]);
+  });
+
+  it("notes how old an answer is that waited for the gateway for a minute or more", async () => {
+    vi.useFakeTimers();
+    const t = setup();
+    await t.gateway.open({ connId: "a", cwd: "/work/alpha" });
+    const table = "| 甲 | 乙 |\n| --- | --- |\n| 1 | 2 |";
+    await t.gateway.takeAnswer("a", table, false, 185_000, 1_000);
+    expect(t.sent[0]?.text.startsWith("（网关中断，补发 3 分钟前的回复）\n")).toBe(true);
+    expect((t.sendText.mock.calls[0] as unknown[])[4]).toBe(`（网关中断，补发 3 分钟前的回复）\n\n${table}`);
+    // Also in a new topic, and when the network holds it back as well.
+    t.sendText.mockRejectedValueOnce(new Error("Bad Request: message thread not found"));
+    await t.gateway.takeAnswer("a", "moved", false, 185_000, 1_000);
+    expect(t.sent.at(-1)).toEqual({ chatId: CHAT, text: "（网关中断，补发 3 分钟前的回复）\nmoved", threadId: 78 });
+    t.sendText.mockRejectedValueOnce(new Error("Telegram API request failed: fetch failed"));
+    await t.gateway.takeAnswer("a", "held", false, 185_000, 1_000);
+    await vi.advanceTimersByTimeAsync(5_000);
+    expect(t.sent.at(-1)?.text).toBe("（网络中断，补发 3 分钟前的回复）\nheld");
+  });
+
+  it("answers before Claude Code gives up, and does not ask for a refused answer again", async () => {
+    vi.useFakeTimers();
+    const t = setup();
+    await t.gateway.open({ connId: "a", cwd: "/work/alpha" });
+    const slow = holdNext(t.sendText); // the rate limit: up to a minute
+    let reply: unknown;
+    void t.gateway.takeAnswer("a", "slow", false, 0, 20_000).then(result => { reply = result; });
+    await vi.advanceTimersByTimeAsync(19_999);
+    expect(reply).toBeUndefined();
+    await vi.advanceTimersByTimeAsync(1);
+    expect(reply).toEqual({});
+    slow.release();
+    t.sendText.mockRejectedValueOnce(new Error("Bad Request: can't parse entities"));
+    expect(await t.gateway.takeAnswer("a", "refused", false, 0, 20_000)).toEqual({});
+    expect(t.logged).toEqual([expect.stringContaining("can't parse entities")]);
+    expect(vi.getTimerCount()).toBe(0);
+  });
+
+  it("sends the answers of a session in order while Telegram holds the first one back, also when Claude Code exits", async () => {
+    const t = setup();
+    await t.gateway.open({ connId: "a", cwd: "/work/alpha" });
+    const first = holdNext(t.sendText);
+    await t.gateway.takeAnswer("a", "one", false, 0, 1);
+    await t.gateway.takeAnswer("a", "two", false, 0, 1);
+    t.gateway.close("a");
+    await new Promise(done => setTimeout(done, 20));
+    expect(t.sent).toEqual([]);
+    first.release();
+    await vi.waitFor(() => expect(t.sent).toEqual([{ chatId: CHAT, text: "two", threadId: 77 }]));
   });
 });
 
@@ -1070,7 +1349,7 @@ describe("BotGateway when Claude Code is gone without a goodbye (thin)", () => {
     expect(await opening).toMatchObject({ ok: true, threadId: 77 });
     expect(await t.poll().reply).toEqual({ events: [
       { type: "prompt", text: "look\n[Telegram 图片] /cache/large.jpg" }, { type: "prompt", text: "next" }] });
-    expect(t.texts()).toEqual(["Claude Code 会话已接入。本话题对应目录 /work/alpha"]);
+    await vi.waitFor(() => expect(t.texts()).toEqual(["Claude Code 会话已接入。本话题对应目录 /work/alpha"]));
   });
 
   it("does not hand them to another process that resumes the session: it says so instead", async () => {
@@ -1092,7 +1371,7 @@ describe("BotGateway when Claude Code is gone without a goodbye (thin)", () => {
     await t.gateway.prepareRestart("a", "s1");
     t.gateway.close("a"); // it may leave without another poll
     await t.open("b", 200);
-    expect(t.texts()).toEqual(["正在重启 Claude Code…", "Claude Code 已重启，对话已接上。"]);
+    await vi.waitFor(() => expect(t.texts()).toEqual(["正在重启 Claude Code…", "Claude Code 已重启，对话已接上。"]));
   });
 
   it("gives an album, and a picture still downloading, to the session in the topic by then, or says nobody is there", async () => {

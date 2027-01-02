@@ -207,14 +207,15 @@ async function serveAgent(spec: AgentSpec, stopping: () => boolean, onStop: Arra
           Array.isArray(body.unhandled) ? body.unhandled as TelegramUpdate[] : []);
         else if (req.url === "/sessions") reply = { sessions: gateway.listSessions() };
         else if (req.url === "/turn-start") gateway.turnStarted(connId);
-        else if (req.url === "/turn-complete") await gateway.turnCompleted(connId, str(body.answer), body.isAborted === true);
-        else if (req.url === "/notice") await gateway.notice(connId, str(body.text));
+        else if (req.url === "/turn-complete") {
+          reply = await gateway.takeAnswer(connId, str(body.answer), body.isAborted === true, num(body.ageMs) ?? 0, POLL_HOLD_MS);
+        } else if (req.url === "/notice") await gateway.notice(connId, str(body.text));
         else if (req.url === "/prompt") {
           const labels = Array.isArray(body.labels) ? body.labels.filter((l): l is string => typeof l === "string") : [];
           reply = { shown: await gateway.openPrompt(connId, str(body.id), str(body.title), str(body.body), labels,
             str(body.textLabel) || undefined) };
         } else if (req.url === "/wait") reply = await gateway.wait(str(body.id), POLL_HOLD_MS);
-        else if (req.url === "/resolve") await gateway.resolveElsewhere(str(body.id));
+        else if (req.url === "/resolve") gateway.resolveElsewhere(str(body.id));
         else if (req.url === "/restart-prepare") reply = { ok: await gateway.prepareRestart(connId, str(body.sessionId)) };
         else { res.writeHead(404).end(); return; }
         res.writeHead(200, { "content-type": "application/json" }).end(JSON.stringify(reply));

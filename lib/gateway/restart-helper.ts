@@ -1,6 +1,6 @@
 // Detached helper for Telegram /restart (tmux only), same steps as the Pi helper
 // (lib/pi/restart-helper.mjs): wait for the old Claude Code to exit, check the
-// tmux pane is back at a shell prompt, then type
+// tmux pane is back at a shell prompt (open one where there was none), then type
 // `cd <cwd> && claude … --plugin-dir <mod> --resume <session>` (the old flags kept).
 // Any failure is logged once; it never retries and never kills anything.
 import { execFileSync } from "node:child_process";
@@ -64,8 +64,15 @@ function alive(pid: number): boolean {
   try { process.kill(pid, 0); return true; } catch (error) { return (error as NodeJS.ErrnoException).code === "EPERM"; }
 }
 
+const runTmux = (args: string[]): string => execFileSync("tmux", args, { encoding: "utf8", timeout: 5_000 }).trim();
+
+/** Before Claude Code exits: a pane that runs nothing else (`tmux new claude`) would close with it, and runRestart has none to type into. */
+export function keepPane(pane: string, tmux = runTmux): void {
+  try { tmux(["set-option", "-p", "-t", pane, "remain-on-exit", "on"]); } catch { /* tmux before 3.0 has no such option for a pane */ }
+}
+
 export async function runRestart(job: RestartJob, io: RestartIo = {}): Promise<boolean> {
-  const tmux = io.tmux ?? ((args: string[]) => execFileSync("tmux", args, { encoding: "utf8", timeout: 5_000 }).trim());
+  const tmux = io.tmux ?? runTmux;
   const isAlive = io.isAlive ?? alive;
   const sleep = io.sleep ?? ((ms: number) => new Promise<void>(done => setTimeout(done, ms)));
   const log = (status: string, detail: string) => {
@@ -83,12 +90,18 @@ export async function runRestart(job: RestartJob, io: RestartIo = {}): Promise<b
       await sleep(200); waited += 200;
     }
     waited = 0;
+    let isOpened = false;
     for (;;) {
-      const current = tmux(["display-message", "-p", "-t", job.pane, "#{pane_current_command}"]);
-      if (SHELLS.has(current)) break;
+      const [dead, current = ""] = tmux(["display-message", "-p", "-t", job.pane, "#{pane_dead} #{pane_current_command}"]).split(" ");
+      if (dead === "1") {
+        // Kept by keepPane. Without a command of its own, respawn-pane would run the pane's first one again.
+        tmux(["respawn-pane", "-t", job.pane, 'exec "$SHELL" -l']);
+        isOpened = true;
+      } else if (SHELLS.has(current)) break;
       if (waited >= shellWaitMs) { log("failed", `pane runs "${current}", not a shell`); return false; }
       await sleep(200); waited += 200;
     }
+    if (isOpened) await sleep(1_000); // it reads its profile first
     // C-u clears any type-ahead on the prompt so it cannot merge with the command.
     tmux(["send-keys", "-t", job.pane, "C-u"]);
     tmux(["send-keys", "-t", job.pane, "-l", "--", restartCommand(job)]);
@@ -98,6 +111,8 @@ export async function runRestart(job: RestartJob, io: RestartIo = {}): Promise<b
   } catch (error) {
     log("failed", (error instanceof Error ? error.message : String(error)).slice(0, 300));
     return false;
+  } finally {
+    try { tmux(["set-option", "-p", "-u", "-t", job.pane, "remain-on-exit"]); } catch { /* as in keepPane, or the pane is gone */ }
   }
 }
 

@@ -23,6 +23,7 @@ import { isClaudeProjectEnabled } from "./claude-projects.ts";
 import { claimBot, type AgentName } from "./ownership.ts";
 import { claudeTelegramDir, runtimeDir } from "./paths.ts";
 import { defaultBot, readRegistryFile } from "./registry.ts";
+import { keepPane } from "./restart-helper.ts";
 import { isPiEnabled } from "../cli/pi-entry.ts";
 
 const POLL_HOLD_MS = 20_000;
@@ -177,7 +178,8 @@ async function serveAgent(spec: AgentSpec, stopping: () => boolean, onStop: Arra
     ...(spec.agent === "claude" ? {
       saveFile: (cwd: string, fileId: string, fileName: string | undefined, signal: AbortSignal) =>
         saveTelegramFile(config, cwd, fileId, fileName, AbortSignal.any([abort.signal, signal])),
-      startRestart: (job: object) => {
+      startRestart: (job: { pane: string }) => {
+        keepPane(job.pane);
         spawn(process.execPath, [helper, JSON.stringify({ ...job, logPath: join(runtimeDir(spec.dataDir), "restart.jsonl") })],
           { detached: true, stdio: "ignore" }).unref();
       },

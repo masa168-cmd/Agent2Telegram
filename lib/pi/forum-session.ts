@@ -98,14 +98,16 @@ export class ForumSession {
   private applyState(state: GatewayState): void {
     if (state.kind === "connecting") return;
     const before = this.threadId;
+    const wasWaiting = this.lastError !== undefined;
     if (state.kind === "connected") {
       this.threadId = state.threadId;
       this.lastError = undefined;
     } else {
-      this.threadId = undefined;
+      // Pi answers Telegram itself: while the gateway is only away, this stays its topic.
+      if (!state.isDown) this.threadId = undefined;
       this.lastError = state.reason;
     }
-    if (before !== this.threadId || state.kind === "waiting") this.deps.onChange();
+    if (before !== this.threadId || wasWaiting || state.kind === "waiting") this.deps.onChange();
   }
 
   getTarget(): ForumTarget | undefined {

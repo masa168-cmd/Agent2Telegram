@@ -2,10 +2,16 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 
 const exit = vi.hoisted(() => ({ available: true, run: vi.fn(() => true) }));
 const spawned = vi.hoisted(() => ({ calls: [] as unknown[][] }));
+/** What the plugin itself asks of tmux, and the exit, in order. */
+const order = vi.hoisted(() => [] as string[]);
 vi.mock("node:child_process", async (importOriginal) => {
   const real = await importOriginal<typeof import("node:child_process")>();
-  // Only spawn is faked (no real helper process); execFileSync stays real for the fake-tmux tests.
-  return { ...real, spawn: (...args: unknown[]) => { spawned.calls.push(args); return { unref: () => {} }; } };
+  // No real helper process and never the real tmux: the tests may run in a pane. The fake-tmux tests name their own program.
+  return { ...real, spawn: (...args: unknown[]) => { spawned.calls.push(args); return { unref: () => {} }; },
+    execFileSync: (file: string, args: string[], ...rest: unknown[]) => {
+      if (file === "tmux") { order.push(args.join(" ")); return ""; }
+      return (real.execFileSync as (...all: unknown[]) => unknown)(file, args, ...rest);
+    } };
 });
 vi.mock("../session-capture.ts", () => ({
   canRequestHostShutdown: () => exit.available,
@@ -58,7 +64,10 @@ describe("/restart planning", () => {
     expect(notify).toHaveBeenCalledWith(expect.stringMatching(/tmux/), "warning");
     expect(spawned.calls).toHaveLength(0); expect(exit.run).not.toHaveBeenCalled();
     vi.stubEnv("TMUX", tmux.TMUX); vi.stubEnv("TMUX_PANE", tmux.TMUX_PANE);
+    expect(order).toEqual([]);
+    exit.run.mockImplementationOnce(() => { order.push("exit"); return true; });
     await handlers.get("restart")("", ctx({ ui: { notify, confirm }, shutdown }));
+    expect(order).toEqual(["set-option -p -t %9 remain-on-exit on", "exit"]); // or a pane of Pi's own closes with it
     expect(confirm).not.toHaveBeenCalled();
     expect(spawned.calls).toHaveLength(1);
     const helperArgs = spawned.calls[0]![1] as string[];
@@ -180,10 +189,11 @@ describe("restart helper", () => {
     expect(restartCommand("/x y")).toBe(`cd '/x y' && pi`);
   });
 
-  async function fakeTmux(current: string) {
+  /** `states`: what the pane is, one per question, the last one from then on. */
+  async function fakeTmux(...states: string[]) {
     const dir = await mkdtemp(join(tmpdir(), "restart-")); dirs.push(dir);
     const bin = join(dir, "tmux"); const calls = join(dir, "calls");
-    await writeFile(bin, `#!/bin/sh\nprintf '%s\\n' "$*" >> "${calls}"\n[ "$1" = display-message ] && echo ${current}\nexit 0\n`);
+    await writeFile(bin, `#!/bin/sh\nprintf '%s\\n' "$*" >> "${calls}"\n[ "$1" = display-message ] || exit 0\nn=$(grep -c ^display-message "${calls}")\nprintf '%s\\n' ${states.map(s => `'${s}'`).join(" ")} | head -n "$n" | tail -n 1\n`);
     await chmod(bin, 0o700);
     const job = { pid: 4242, pane: "%9", cwd: "/x y", sessionFile: "/s/a.jsonl", logPath: join(dir, "log"), tmux: bin,
       exitWaitMs: 400, shellWaitMs: 400 };
@@ -191,28 +201,35 @@ describe("restart helper", () => {
   }
 
   it("waits for the old Pi to exit, clears the prompt and types the exact command", async () => {
-    const f = await fakeTmux("bash");
+    const f = await fakeTmux("0 bash");
     let checks = 0;
     expect(await runRestart(f.job, { isAlive: () => ++checks < 3 })).toBe(true);
     const calls = (await f.calls()).trim().split("\n");
-    expect(calls).toEqual(["display-message -p -t %9 #{pane_current_command}", "send-keys -t %9 C-u",
-      `send-keys -t %9 -l -- cd '/x y' && pi --session '/s/a.jsonl'`, "send-keys -t %9 Enter"]);
+    expect(calls).toEqual(["display-message -p -t %9 #{pane_dead} #{pane_current_command}", "send-keys -t %9 C-u",
+      `send-keys -t %9 -l -- cd '/x y' && pi --session '/s/a.jsonl'`, "send-keys -t %9 Enter", "set-option -p -u -t %9 remain-on-exit"]);
     expect((await f.log())[0]).toMatchObject({ status: "sent" });
   });
+  it("opens a shell first when Pi was the pane's own command (tmux new pi)", async () => {
+    const f = await fakeTmux("0 pi", "1 pi", "0 bash");
+    expect(await runRestart({ ...f.job, shellWaitMs: 2_000 }, { isAlive: () => false })).toBe(true);
+    const ask = "display-message -p -t %9 #{pane_dead} #{pane_current_command}";
+    expect((await f.calls()).trim().split("\n")).toEqual([ask, ask, `respawn-pane -t %9 exec "$SHELL" -l`, ask, "send-keys -t %9 C-u",
+      `send-keys -t %9 -l -- cd '/x y' && pi --session '/s/a.jsonl'`, "send-keys -t %9 Enter", "set-option -p -u -t %9 remain-on-exit"]);
+  });
   it("types plain pi when the job has no session file (/tg-setup on an empty session)", async () => {
-    const f = await fakeTmux("bash");
+    const f = await fakeTmux("0 bash");
     const { sessionFile: _unused, ...job } = f.job;
     expect(await runRestart(job, { isAlive: () => false })).toBe(true);
     expect((await f.calls()).trim().split("\n")).toContain(`send-keys -t %9 -l -- cd '/x y' && pi`);
   });
   it("gives up without typing when the old Pi never exits", async () => {
-    const f = await fakeTmux("bash");
+    const f = await fakeTmux("0 bash");
     expect(await runRestart(f.job, { isAlive: () => true })).toBe(false);
-    expect(await f.calls()).toBe("");
+    expect(await f.calls()).toBe("set-option -p -u -t %9 remain-on-exit\n");
     expect((await f.log())[0]).toMatchObject({ status: "failed", detail: expect.stringMatching(/still running/) });
   });
   it("gives up without typing when the pane is not back at a shell", async () => {
-    const f = await fakeTmux("vim");
+    const f = await fakeTmux("0 vim");
     expect(await runRestart(f.job, { isAlive: () => false })).toBe(false);
     expect(await f.calls()).not.toMatch(/send-keys/);
     expect((await f.log())[0]).toMatchObject({ status: "failed", detail: expect.stringMatching(/not a shell/) });

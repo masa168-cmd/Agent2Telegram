@@ -421,7 +421,7 @@ export default function piTelegramPlusEx(rawPi: ExtensionAPI): void {
     refreshStatus();
     const forumLease = forum.lease();
     // Disconnected (a2t disable, gateway down): announce again once it is back.
-    if (!forumLease) { announcedForumLease = undefined; return; }
+    if (!forumLease || forum.lastError) { announcedForumLease = undefined; return; }
     if (announcedForumLease === forumLease) return;
     announcedForumLease = forumLease;
     const target = forum.getTarget()!;

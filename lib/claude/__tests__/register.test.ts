@@ -25,7 +25,7 @@ async function session() {
   const gateway = { isDown: false, isKnown: false, refusal: undefined as string | undefined, openMs: 0, hasTopic: false, replyMs: 0, taken: [] as Answer[], opened: [] as string[], counts: [] as unknown[], events: [] as object[] };
   /** What Claude Code keeps for the plugin (`$.state`), and the prompts it got: the first one runs, the others wait until it is idle. */
   const state = new Map<string, unknown>();
-  const claude = { got: [] as string[], started: 0, starts: [] as (() => void)[] };
+  const claude = { got: [] as string[], started: 0, starts: [] as (() => void)[], aborted: [] as string[] };
   let endPoll: (() => void) | undefined;
   let breakPoll: (() => void) | undefined;
   const answer = async (path: string, body: Answer & { cwd: string; taken?: number }): Promise<unknown> => {
@@ -79,6 +79,7 @@ async function session() {
         if (claude.got.length > 1) await new Promise<void>(done => { claude.starts.push(done); });
         return reach({ text });
       } },
+      turn: { abort: async ({ turnId }: { turnId: string }) => { claude.aborted.push(turnId); } },
       process: { run: async () => ({ stdout: "100\n" }) },
       env: { get: async (name: string) => (name === "HOME" ? "/home/me" : undefined) },
       session: { id: async () => "s1", root: async () => "/work/alpha" },
@@ -95,6 +96,10 @@ async function session() {
     gateway, pass, claude,
     /** Messages from the topic. */
     say: async (...texts: string[]) => { gateway.events.push(...texts.map(text => ({ type: "prompt", text }))); endPoll?.(); await pass(); },
+    /** /stop from the topic. */
+    stop: async () => { gateway.events.push({ type: "abort" }); endPoll?.(); await pass(); },
+    /** A turn starts. */
+    begin: async (turnId: string) => { await fire("turn.start", { turnId }).done; await pass(); },
     /** The running turn ends: the next prompt's turn starts. */
     next: async () => { claude.starts.shift()?.(); await pass(); },
     /** Claude Code loads the plugin again, as it does in a running session when an upgrade replaces its files. */
@@ -108,8 +113,8 @@ async function session() {
     /** A second one is a /resume. */
     start: async (isInteractive = true) => { await fire("session.start", { cwd: "/work/alpha", isInteractive }).done; await pass(); },
     /** A turn ends with this answer. Returns its hook, which has answered Claude Code without waiting for Telegram. */
-    finish: async (text: string) => {
-      const { hook, done } = fire("turn.complete", { turnId: "t", answer: text, reason: "answer", isAborted: false });
+    finish: async (text: string, turnId = "t") => {
+      const { hook, done } = fire("turn.complete", { turnId, answer: text, reason: "answer", isAborted: false });
       await done;
       await pass();
       return hook;
@@ -323,6 +328,22 @@ describe("Claude Code plugin: when Claude Code loads it again", () => {
     await t.reload();
     await t.pass(60_000);
     expect(t.texts()).toEqual(["one", "two"]);
+  });
+
+  it("stops the turn that is running, and no turn that is over", async () => {
+    const t = await session();
+    await t.start();
+    await t.begin("t1");
+    await t.reload(); // as Claude Code does right after the first turn that follows an upgrade has started
+    await t.stop();
+    expect(t.claude.aborted).toEqual(["t1"]);
+    await t.finish("one", "t1");
+    await t.reload();
+    await t.stop();
+    await t.begin("t2");
+    await t.reload(undefined, () => t.finish("two", "t2"));
+    await t.stop();
+    expect(t.claude.aborted).toEqual(["t1"]);
   });
 
   it("keeps nothing for a directory that is not enabled any more", async () => {

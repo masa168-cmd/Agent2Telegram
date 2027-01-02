@@ -55,6 +55,7 @@ function setup(threads: Thread[], enabled = new Set(["/work/a"]), { dataDir = ""
   let nextThread = 900;
   const sent: Array<{ text: string; threadId?: number }> = [];
   let isHeld = false;
+  const typing = vi.fn(async () => undefined);
   const gateway = new BotGateway({
     dataDir, mode: "thin", agentLabel: "Codex", commands: CODEX_COMMANDS,
     isEnabled: cwd => enabled.has(cwd),
@@ -70,7 +71,7 @@ function setup(threads: Thread[], enabled = new Set(["/work/a"]), { dataDir = ""
         sent.push({ text, threadId });
         return [{ message_id: 1 }];
       }) as never,
-      sendChatAction: vi.fn(async () => undefined), sendButtons: vi.fn() as never, editText: vi.fn(), answerCallbackQuery: vi.fn(),
+      sendChatAction: typing, sendButtons: vi.fn() as never, editText: vi.fn(), answerCallbackQuery: vi.fn(),
     },
   });
   const codex = fakeCodex(threads, turns);
@@ -82,7 +83,7 @@ function setup(threads: Thread[], enabled = new Set(["/work/a"]), { dataDir = ""
     chat: { id: CHAT, type: "supergroup" }, from: { id: USER }, message_thread_id: threadId, text } } as TelegramUpdate);
   /** From here on Telegram holds every message back (the rate limit). */
   const holdSends = () => { isHeld = true; };
-  return { gateway, bridge, codex, sent, say, enabled, holdSends, dataDir, postedPath, texts: () => sent.map(s => s.text) };
+  return { gateway, bridge, codex, sent, typing, say, enabled, holdSends, dataDir, postedPath, texts: () => sent.map(s => s.text) };
 }
 
 async function until(check: () => boolean, ms = 1_000): Promise<void> {
@@ -249,7 +250,9 @@ describe("CodexBridge and turns that end while the gateway is away", () => {
     turn("t2", "missed 1");
     turn("t3", "", "interrupted", 0); // within the same second
     turn("t4", "missed 2", "completed", 0);
-    expect((await restart()).texts()).toEqual([WELCOME, "missed 1", "（已中断）", "missed 2"]);
+    const back = await restart();
+    expect(back.texts()).toEqual([WELCOME, "missed 1", "（已中断）", "missed 2"]);
+    expect(back.typing).not.toHaveBeenCalled(); // they are over
     expect((await restart()).texts()).toEqual([WELCOME]);
   });
 
@@ -278,6 +281,35 @@ describe("CodexBridge and turns that end while the gateway is away", () => {
     expect(t.texts()).toEqual([WELCOME]);
     await complete(t, ended("t1", "all of it"));
     expect(t.texts()).toEqual([WELCOME, "all of it"]);
+  });
+
+  it("takes up the running turn: typing, /stop, and messages that join it", async () => {
+    const { history, restart } = await shown();
+    history.push({ ...ended("t1", "so far"), status: "inProgress", completedAt: null });
+    const t = await restart();
+    expect(t.typing).toHaveBeenCalled();
+    await t.say("this too");
+    await t.say("/stop");
+    await vi.waitFor(() => expect(t.codex.calls.slice(-2)).toMatchObject([
+      { method: "turn/steer", params: { threadId: "t1", expectedTurnId: "t1" } },
+      { method: "turn/interrupt", params: { threadId: "t1", turnId: "t1" } }]));
+  });
+
+  it("does not take a turn for running that ends just as the gateway comes back", async () => {
+    const { first, history } = await shown();
+    history.push({ ...ended("t1", "so far"), status: "inProgress", completedAt: null });
+    const t = setup([{ id: "t1", cwd: "/work/a", onDisk: true }], undefined, { turns: { t1: history }, dataDir: first.dataDir });
+    const call = t.codex.rpc.call;
+    t.codex.rpc.call = async <T>(method: string, params: unknown) => {
+      const reply = await call<T>(method, params);
+      if (method === "thread/resume") void complete(t, ended("t1", "all of it")); // read together with the reply
+      return reply;
+    };
+    await t.bridge.scan();
+    await settled();
+    expect(t.texts()).toEqual([WELCOME, "all of it"]);
+    await t.say("/stop");
+    await vi.waitFor(() => expect(t.texts().at(-1)).toBe("当前没有进行中的回合。"));
   });
 
   it("posts no older answer again when the last one was taken back in the terminal", async () => {

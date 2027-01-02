@@ -8,6 +8,7 @@ import { existsSync, mkdirSync, renameSync, rmSync, writeFileSync } from "node:f
 import { isAbsolute, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { getAgentDir } from "../../core/config.ts";
+import { keepPane } from "../restart-helper.mjs";
 import { canRequestHostShutdown, requestHostShutdown } from "../session-capture.ts";
 
 export type RestartJob = { pid: number; pane: string; cwd: string; sessionFile: string; logPath: string };
@@ -146,6 +147,7 @@ export function registerLifecycleCommands(registry: CommandRegistry): void {
         ui.notify("重启助手启动失败，Pi 未退出。", "error");
         return;
       }
+      keepPane(plan.job.pane);
       ui.notify("正在重启 Pi…", "info");
       // ctx.shutdown() only notifies (session-capture replaces it); use the mode's real exit.
       if (!requestHostShutdown()) ui.notify("未能调用 Pi 的退出接口，Pi 未退出；重启助手会在 30 秒后放弃。", "error");

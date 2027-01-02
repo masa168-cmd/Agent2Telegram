@@ -225,7 +225,7 @@ export class CodexBridge {
     void this.pump(id, tracked);
   }
 
-  /** From here on its events arrive. Turns that ended before, while nobody listened, are posted now. */
+  /** From here on its events arrive. Turns that ended before, while nobody listened, are posted now; one that is running is taken up. */
   private async subscribe(id: string, tracked: Tracked): Promise<void> {
     let turns: Turn[];
     try {
@@ -236,6 +236,11 @@ export class CodexBridge {
     } catch { return; /* not on disk yet: retried by the next scan */ }
     const posted = this.posted.get(id);
     if (!posted) return;
+    const newest = turns[0];
+    if (newest?.status === "inProgress" && newest.id !== posted.turnId) { // else its end has been announced since
+      tracked.activeTurnId = newest.id;
+      this.deps.gateway.turnStarted(tracked.connId);
+    }
     // Newest first. The last posted one can be missing: taken back in the terminal, or more than MISSED_LIMIT turns ago.
     const last = turns.findIndex(turn => turn.id === posted.turnId);
     // A running turn has no completedAt: it is announced when it ends.

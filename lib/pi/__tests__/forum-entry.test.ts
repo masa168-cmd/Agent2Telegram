@@ -286,24 +286,27 @@ describe("real extension entry wired to fake Pi and Telegram (offline)", () => {
     await new Promise(resolve => setTimeout(resolve, 50));
     expect(f.texts().some(text => text.includes("终端里有对话框"))).toBe(false);
   });
-  it("sends local output to its topic while connected, and stops when the gateway drops it", async () => {
+  it("sends local output to its topic, also while the gateway is away, and stops when the gateway drops it", async () => {
     const f = await setup();
     await f.emit("message_end", { message: { role: "assistant", content: [{ type: "text", text: "local output" }] } });
     await vi.waitFor(() => expect(f.calls.some(c => c.method === "sendMessage" && c.body.text.includes("local output")
       && c.body.message_thread_id === 11)).toBe(true));
-    f.gateway().deps.onState({ kind: "waiting", reason: "Telegram 网关未运行（a2t status）。" });
+    f.gateway().deps.onState({ kind: "waiting", reason: "Telegram 网关未运行（a2t status）。", isDown: true });
+    await f.emit("message_end", { message: { role: "assistant", content: [{ type: "text", text: "meanwhile" }] } });
+    await vi.waitFor(() => expect(f.calls.some(c => c.method === "sendMessage" && String(c.body.text).includes("meanwhile"))).toBe(true));
+    f.gateway().deps.onState({ kind: "waiting", reason: "此目录未开启 Telegram", isDown: false });
     await f.emit("message_end", { message: { role: "assistant", content: [{ type: "text", text: "while offline" }] } });
     await new Promise(resolve => setTimeout(resolve, 50));
     expect(f.calls.some(c => c.method === "sendMessage" && String(c.body.text).includes("while offline"))).toBe(false);
   });
-  it("announces itself again when it comes back after a2t disable / enable", async () => {
+  it.each([["a2t disable / enable", false], ["a restart of the gateway", true]])("announces itself again when it comes back after %s", async (_name, isDown) => {
     const f = await setup();
     const notices = () => f.calls.filter(c => c.method === "sendMessage" && String(c.body.text).includes("本话题对应目录")).length;
     expect(notices()).toBe(1);
     // The notice names the directory (outside home: the absolute path).
     const notice = f.calls.find(c => c.method === "sendMessage" && String(c.body.text).includes("本话题对应目录"));
     expect(String(notice?.body.text)).toContain(`<code>${realpathSync(f.cwd)}</code>`);
-    f.gateway().deps.onState({ kind: "waiting", reason: "此目录未开启 Telegram" });
+    f.gateway().deps.onState({ kind: "waiting", reason: "此目录未开启 Telegram", isDown });
     f.gateway().deps.onState({ kind: "connected", threadId: 11 });
     await vi.waitFor(() => expect(notices()).toBe(2), { timeout: 4000 });
   });

@@ -18,7 +18,8 @@ export type GatewayOpen = {
 export type GatewayState =
   | { kind: "connecting" }
   | { kind: "connected"; threadId: number }
-  | { kind: "waiting"; reason: string };
+  /** `isDown`: the gateway cannot be reached; else it refused this session. */
+  | { kind: "waiting"; reason: string; isDown: boolean };
 
 type Event = { type: "update"; update: TelegramUpdate } | { type: "log"; text: string } | { type: string };
 type Reply = { ok?: boolean; threadId?: number; reason?: string; notices?: string[]; events?: Event[]; unknown?: boolean;
@@ -109,9 +110,9 @@ export class GatewayClient {
     void this.run();
   }
 
-  private refuse(reason: string): void {
+  private refuse(reason: string, isDown = false): void {
     this.connected = false;
-    if (reason !== this.lastReason) this.deps.onState({ kind: "waiting", reason });
+    if (reason !== this.lastReason) this.deps.onState({ kind: "waiting", reason, isDown });
     this.lastReason = reason;
   }
 
@@ -119,7 +120,7 @@ export class GatewayClient {
     this.deps.onState({ kind: "connecting" });
     const reply = await this.post("/open", { ...this.open });
     if (this.stopped) return false;
-    if (reply === undefined) { this.refuse("Telegram 网关未运行（a2t status）。"); return false; }
+    if (reply === undefined) { this.refuse("Telegram 网关未运行（a2t status）。", true); return false; }
     if (!reply.ok) { this.refuse(reply.reason ?? "Telegram 话题尚未就绪。"); return false; }
     if (!reply.threadId) {
       // The gateway took us but has no topic yet. Say why, once.
@@ -152,7 +153,7 @@ export class GatewayClient {
       this.polling = undefined;
       if (reply === undefined) {
         this.buttons.unshift(...messageIds);
-        this.refuse("Telegram 网关未运行（a2t status）。");
+        this.refuse("Telegram 网关未运行（a2t status）。", true);
         await this.sleep(RETRY_DOWN_MS);
         continue;
       }

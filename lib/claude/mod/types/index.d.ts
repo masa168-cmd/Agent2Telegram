@@ -6,7 +6,7 @@ export type Answer = { answer: string; isAborted: boolean; at: number }
 declare module 'claude-code' {
   interface PluginState {
     agent2telegram: {
-      held: { prompts: string[]; answers: Answer[]; taken: number } | null
+      held: { prompts: string[]; answers: Answer[]; taken: number; turn?: string } | null
     }
   }
 }

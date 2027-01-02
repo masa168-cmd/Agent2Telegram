@@ -76,9 +76,25 @@ describe("ForumSession over the agent2telegram gateway", () => {
     const t = setup();
     await t.forum.prepare(t.ctx());
     t.clients[0]!.deps.onState({ kind: "connected", threadId: 11 });
-    t.clients[0]!.deps.onState({ kind: "waiting", reason: "Telegram 网关未运行（a2t status）。" });
+    t.clients[0]!.deps.onState({ kind: "waiting", reason: "此目录未开启 Telegram", isDown: false });
     expect(t.forum.getTarget()).toBeUndefined();
-    expect(t.forum.lastError).toContain("网关未运行");
+    expect(t.forum.lastError).toContain("未开启");
+  });
+
+  it("keeps its topic while the gateway is away: Pi answers Telegram itself", async () => {
+    const t = setup();
+    await t.forum.prepare(t.ctx());
+    const { onState } = t.clients[0]!.deps;
+    onState({ kind: "waiting", reason: "网关未运行", isDown: true }); // none yet
+    expect(t.forum.getTarget()).toBeUndefined();
+    onState({ kind: "connected", threadId: 11 });
+    const lease = t.forum.lease();
+    t.onChange.mockClear();
+    onState({ kind: "waiting", reason: "网关未运行", isDown: true });
+    expect([t.forum.lease(), t.forum.lastError]).toEqual([lease, "网关未运行"]);
+    onState({ kind: "connected", threadId: 11 });
+    expect([t.forum.lease(), t.forum.lastError]).toEqual([lease, undefined]);
+    expect(t.onChange).toHaveBeenCalledTimes(2); // the status line says both
   });
 
   it("hands the topic's updates to Pi under its target, and ignores an older connection's", async () => {

@@ -2,6 +2,14 @@
 
 ## [Unreleased]
 
+- `/restart` also works for a Pi or Claude Code that is the tmux pane's own command (`tmux new pi`). Its pane closed when it exited, and nothing could start it again. The pane now stays (tmux 3.0 or later), and a login shell is opened in it for the start command.
+
+- Pi: answers reach the topic while the gateway is down or restarting. Pi sends them itself, but gave up its topic as soon as the gateway was out of reach. It still does when the gateway refuses it (`a2t disable`).
+
+- Codex: a turn that is running when the gateway starts is taken up. After a restart of the gateway in the middle of a turn, `/stop` said "当前没有进行中的回合。" and the topic did not show typing.
+
+- Claude Code: `/stop` works in the first turn after an upgrade. Claude Code loads the plugin again just after that turn has started, and the new copy did not know the turn. In the upgrade to this version it can still fail once: the old copy does not note the turn.
+
 - Messages sent while the gateway is down, or before their session has registered again, are handled now. They used to be refused ("没有在线…"): the gateway takes messages at once, its sessions are back about 5 s later. For the first 10 s after its start it now keeps a message (also a tapped button in Pi's topic) for a session that is not back yet, and refuses it only when that time is over. The messages after it wait too, so their order stays and a second restart loses none. A message to a topic whose session is really gone therefore holds up the Bot's other topics, until second 10 at the latest. Nothing changes after that.
 
 - Codex: turns that end while the gateway is down or restarting reach Telegram, as Claude Code's do: in order, at most the last 10 of a session, and with "（网关中断，补发 N 分钟前的回复）" above those that are a minute late or more; one that was on its way to Telegram when the gateway stopped can come twice. The gateway notes the last posted turn of each session in `codex/runtime/posted.json`, and has Codex list the newest turns when it connects again. The first turn of a new session now arrives too when it ends before the gateway has found the session (up to 5 s). Turns from a time in which the directory was not enabled are not posted.

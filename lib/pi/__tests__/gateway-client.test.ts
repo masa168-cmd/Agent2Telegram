@@ -52,12 +52,21 @@ describe("Pi's gateway client", () => {
     expect(t.requests.filter(r => r.path === "/open")).toHaveLength(2);
   });
 
+  it("says so when the gateway stops while Pi waits for messages", async () => {
+    const t = setup({ "/open": [{ ok: true, threadId: 11 }, { ok: true, threadId: 11 }], "/poll": [undefined] });
+    t.client.start({ cwd: "/w", pid: 1 });
+    await t.done;
+    expect(t.states.filter(s => s.kind !== "connecting").slice(0, 3)).toEqual([{ kind: "connected", threadId: 11 },
+      { kind: "waiting", reason: "Telegram 网关未运行（a2t status）。", isDown: true }, { kind: "connected", threadId: 11 }]);
+  });
+
   it("says the gateway is not running, once, and keeps trying", async () => {
     const t = setup({ "/open": [undefined, undefined, { ok: false, reason: "此目录已有另一个 Pi 会话接入 Telegram" }] });
     t.client.start({ cwd: "/w", pid: 1 });
     await t.done;
     const waiting = t.states.filter(s => s.kind === "waiting");
-    expect(waiting.map(s => s.kind === "waiting" && s.reason)).toEqual(["Telegram 网关未运行（a2t status）。", "此目录已有另一个 Pi 会话接入 Telegram"]);
+    expect(waiting).toEqual([{ kind: "waiting", reason: "Telegram 网关未运行（a2t status）。", isDown: true },
+      { kind: "waiting", reason: "此目录已有另一个 Pi 会话接入 Telegram", isDown: false }]);
   });
 
   it("shows the pairing instructions while the Bot is not paired", async () => {

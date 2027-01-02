@@ -65,7 +65,7 @@ let promptChain: Promise<unknown> = Promise.resolve()
 /** How many events this session took since the gateway accepted it: after a reload, the gateway brings what never arrived. */
 let taken: number | undefined
 /**
- * These three once more, where they outlast this module: Claude Code loads it again in a running session
+ * These three, and the running turn, once more, where they outlast this module: Claude Code loads it again in a running session
  * when an upgrade replaces its files. Nothing (null) for a session whose answers are not for Telegram.
  */
 const HELD = { plugin: 'agent2telegram', key: 'held' } as const
@@ -315,7 +315,8 @@ async function pickCommand($: EngineInterface): Promise<void> {
 
 async function hold($: EngineInterface): Promise<void> {
   try {
-    await $.state.set(HELD, handOver ? { prompts: [...waiting], answers: [...unsent], taken: taken ?? 0 } : null)
+    await $.state.set(HELD, handOver
+      ? { prompts: [...waiting], answers: [...unsent], taken: taken ?? 0, ...(runningTurn === undefined ? {} : { turn: runningTurn }) } : null)
   } catch { /* unloaded just now */ }
 }
 
@@ -325,6 +326,7 @@ async function restore($: EngineInterface): Promise<void> {
   if (!held) return
   handOver = () => giveAnswers($)
   taken = held.taken
+  runningTurn ??= held.turn
   unsent.push(...held.answers)
   for (const text of held.prompts) void submit($, text)
 }
@@ -487,6 +489,7 @@ export const register: Register = (on) => {
     if (e.agentId !== undefined) return next(e)
     runningTurn = e.turnId
     apiFailure = undefined
+    void hold($) // Claude Code may load this module again just now: /stop needs the turn
     void call($, '/turn-start')
     return next(e)
   })
@@ -494,11 +497,11 @@ export const register: Register = (on) => {
   on('turn.complete', async ($, e, next) => {
     const result = await next(e)
     if (e.agentId !== undefined) return result
-    if (runningTurn === e.turnId) runningTurn = undefined
     // A turn an API error ended has no answer: Telegram gets what the terminal shows.
     const failure = e.reason === 'error' ? `⚠️ ${apiFailure ?? '本回合因 API 错误中断，详情见终端。'}` : undefined
     apiFailure = undefined
     await restored
+    if (runningTurn === e.turnId) runningTurn = undefined
     if (!handOver) return result
     unsent.push({ answer: [e.answer.trim(), failure].filter(Boolean).join('\n\n'), isAborted: e.isAborted, at: Date.now() })
     if (unsent.length > UNSENT_LIMIT) unsent.shift()
